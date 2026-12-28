@@ -1,0 +1,538 @@
+\chapter{Operating Pretraining Runs on NVIDIA and AMD Clusters}\label{eng:run}
+
+You have been offered a second node for tonight's run. The first has eight GPUs. On each of them you can put three sequences of length 2048 through the decoder at a time. The second also has eight GPUs, but each can take only one such sequence. You have already tuned the learning rate for an update on 192 sequences. Should you take the second node?
+
+I would first ask how long one sequence takes on each machine, how much of the gradient transfer remains after the last backward multiplication, and what you are paying for the two reservations. We will work out an example in which the second node shortens the run and increases the bill. We will also see how giving both machines the same work makes the two nodes together slower than the first one alone.
+
+There is a further question if the first node runs CUDA and the second runs ROCm. The proposed schedule requires a way of combining the two derivatives. I give separate launch procedures for a cluster using either software stack. The section on joint training specifies the additional operations required to connect the two. The program accompanying this chapter implements data parallelism and sharding within one supported stack.
+
+\section{A Reproducible First Update}\label{eng:first}
+
+The first result I would ask you to bring back from the cluster is a parameter update you can reproduce on your workstation. It is difficult to locate a mistake in a training run if the first discrepancy you notice is a difference in the answers to questions about the guide a week later.
+
+The small decoder in \texttt{code/pretrain.py} fits on a CPU. The same training loop accepts designs A through E of Section~\ref{sizes}. Start with the small decoder so that you can afford to keep the parameters before and after the update and examine any entry of the derivative. Run these commands from the directory containing \texttt{book.tex}.
+
+\begin{lstlisting}
+python3 code/pretrain.py
+python3 code/check_pretrain.py
+\end{lstlisting}
+
+The first command trains on a stream whose entries can be reconstructed from their positions. It takes the file system out of the calculation. Keep the timing of this run for comparison when you introduce a reader. The loss on the generated stream tells you little about language.
+
+The second program asks whether partitioning a batch changes the derivative. It also interrupts a run, restores the checkpoint and completes the run. These tests answer different questions. A reader that skips a batch only on resumption will pass the partition test. A program that divides every derivative by the wrong number of workers can resume faithfully and still fail the comparison with a single worker. The program also checks the parameter counts of the larger designs without allocating their weight arrays.
+
+\subsection{The Input Stream}
+
+For a language run supply a one-dimensional NumPy file containing integer token identifiers in the intended training order. The validation file uses the same vocabulary and a separate set of document families. I use a continuous stream in this chapter. Adjacent documents in one row can attend across their end marker. For independent documents use the boundaries and mask of Chapter~\ref{d:pack}. A binary array of identifiers alone does not specify that mask.
+
+Suppose a row begins at $iT$ and has $T$ inputs. Its labels occupy $iT+1$ through $(i+1)T$ inclusive. The last label is the next row's first input. No target gets scored twice. Thus $U$ updates of $B$ rows need $UBT+1$ identifiers. The program refuses a shorter file. This catches a common accident in which the second half of a run repeats the first because the loader silently wrapped around.
+
+\lstinputlisting[language=Python,firstline=51,lastline=67]{code/pretrain.py}
+
+Here is a complete small file preparation example using the exclusions of Section~\ref{d:feed}. I keep only the text for this experiment and reserve 256 for a document end. The tiny vocabulary has 512 rows. A published tokeniser requires its own end identifier and a check that every identifier, including the largest special one, fits the table.
+
+\begin{lstlisting}[language=Python,caption={Two Short Streams Built from the Supplied Records}]
+import sys, json
+import numpy as np
+sys.path.insert(0, "code")
+from pipeline import EXAMPLES, prepare
+rows = [json.loads(s) for s in EXAMPLES.read_text(
+    encoding="utf-8").splitlines()]
+train, valid = [], []
+for held, key, body, image in prepare(rows, {"V"}):
+    stream = valid if held else train
+    stream.extend(body + [256])
+assert (len(train), len(valid)) == (26, 3)
+np.save("train.npy", np.array(train, dtype="<u4"))
+np.save("valid.npy", np.array(valid, dtype="<u4"))
+\end{lstlisting}
+
+\begin{lstlisting}
+python3 code/pretrain.py --data train.npy --valid valid.npy \
+  --revision guides-v1 --length 2 --micro 2 --accum 2 \
+  --steps 3 --warmup 1
+\end{lstlisting}
+
+This consumes 24 targets from the training stream, leaving one unused after the initial input. There are two validation targets. Use this command to inspect which bytes the decoder predicts. For an actual run I would write fixed-size files with an index over the shards, as in Section~\ref{d:prepare}. The single memory map in this program is convenient for a pilot. Preparing a trillion identifiers in a Python list would use much more memory than the final array.
+
+The revision string identifies the combination of tokeniser, data manifest, split, end-marker policy and order. In the example I assigned the name myself. For a training run derive the name from the immutable manifest and check each local copy against its recorded digest. The program compares the supplied names on restart. It cannot detect a file changed under the same name.
+
+\subsection{The Batch Invariant}
+
+Write $b_r$ for the number of rows in one forward call on replica $r$ and $K$ for the common number of backward calls per update. The batch has $B=K\sum_r b_r$ rows. At call $j$, with $0\leq j<K$, replica $r$ begins at
+\[
+ uB+j\sum_i b_i+\sum_{i<r}b_i
+\]
+for update $u$ counted from zero. Each term has units of rows. The interval ends where the following replica begins. The last replica of the last call ends immediately before $(u+1)B$. Hence a change of the partition that preserves $B$ also preserves the ordered set of examples in each update.
+
+For instance take two replicas, $b_0=2$, $b_1=1$ and $K=2$. The first reads rows 0, 1, 3 and 4. The second reads 2 and 5. The distributed library averages derivatives across the two replicas. Each must therefore differentiate twice its sum of losses divided by $6T$. Averaging the local means would give each of the two rows on the second replica twice the weight of a row on the first. This is the calculation of Chapter~\ref{sys:distribution} with a denominator you know before reading the files.
+
+\lstinputlisting[language=Python,firstline=69,lastline=77]{code/pretrain.py}
+
+For DistributedDataParallel (DDP), the first $K-1$ forward and backward calls both take place inside \texttt{no\_sync} \cite{engDDP}. The last backward call includes the previous derivatives in the gradient reduction. Clip the result once, then update the optimiser. Clipping the local derivatives first can change the direction of their mean. In the sharded version I leave the ordinary reductions enabled on every call. This costs more communication and avoids retaining a full set of unsharded gradients during accumulation.
+
+With length 17 and six rows the test has 102 targets. I computed one derivative with all six rows, then simulated the two replicas separately in double precision with activation recomputation enabled. The maximum absolute difference over the parameter derivatives was $2.08\times10^{-17}$ on the CPU. This checks the example assignments and the scaling. It leaves the collectives, device kernels and network to be tested on the reservation.
+
+For masked examples replace $BT$ by the count of scored targets pooled over the entire update. If the count is known only after decoding, prepare the microbatches first or accumulate unnormalised derivatives and multiply the synchronised result by the appropriate factor before clipping. Check the handling of a replica with no scored targets. Its local derivative can be zero while the other replicas still require it to participate.
+
+\subsection{A Comparison Before Timing}
+
+I would keep a copy of the token identifiers in the first complete update, including the target that falls just beyond each input row. Run the model on these rows in one process. Save the sum of the losses, the number of contributing positions and the derivative of a parameter used near the beginning of the network. A row of the input embedding table for a digit occurring several times will do. Make the comparison before clipping or applying the optimiser.
+
+Give the workers disjoint parts of these same rows. After synchronisation, the derivative on a complete replica should agree with the saved derivative to the precision of the reduction. For a partitioned table, compare the corresponding part on its owner. If you find a discrepancy, first compare the ordered row offsets and then the total number of targets. If those agree and the derivatives differ by almost precisely the number of workers, check whether you have divided by that number in both the training code and the collective operation.
+
+Repeat the comparison with the long records assigned to a different worker. Equal numbers of targets on every worker would conceal an average of local means. Only after the comparison survives an unequal assignment would I time a change to the work allocated to each type of GPU.
+
+\section{The Reservation and the Machine Inventory}\label{eng:inventory}
+
+The product family alone is insufficient to choose a microbatch. The H100 SXM and H100 NVL entries in the manufacturer's table differ even in memory size. Here are several advertised capacities \cite{engH,engMi}. The table uses the manufacturers' units. For the allocation calculation take the byte count reported by the runtime on each visible device.
+
+\begin{center}
+\begin{tabular}{llr}\toprule
+Platform & Accelerator & Advertised memory\\\midrule
+NVIDIA & H100 SXM & 80 GB\\
+NVIDIA & H100 NVL & 94 GB\\
+NVIDIA & H200 SXM & 141 GB\\
+AMD & Instinct MI300X & 192 GB\\
+AMD & Instinct MI325X & 256 GB\\\bottomrule
+\end{tabular}
+\end{center}
+
+I would save the scheduler allocation, host names, accelerator identities, CPU sockets, network interface placement and the exact training image digest with the run. Record the driver separately. A container digest does not pin the driver loaded by the host. Within the chosen image record the PyTorch build, accelerator runtime, communication library and attention implementation. The first table to compare after a slow restart is the table of rank placements.
+
+The two sets of inventory commands below use the vendor management tools \cite{engSMI,engASMI}. Run the pair for the installed platform.
+
+\begin{lstlisting}[caption={Inventory Commands Inside the Allocated Environment}]
+# NVIDIA
+nvidia-smi -L
+nvidia-smi topo -m
+
+# AMD
+rocminfo
+amd-smi list
+
+# Either PyTorch build
+python3 -m torch.utils.collect_env
+\end{lstlisting}
+
+For each process print the global rank, local rank, host and the device selected by the local rank. Match the device to a physical identifier in the inventory. The same ordinal zero on two hosts is normal. Two workers on the same host using the same physical GPU require an explanation. A scheduler can restrict a task to one device and renumber it zero. The launch script below expects the task on a node to see all the GPUs it will distribute to its children.
+
+On a two-socket host I would copy a fixed batch from pinned memory first with workers bound near its GPU and then with workers on the other socket. Repeat while the network transfers gradients. A topology diagram identifies the possible routes. The concurrent test tells you whether the extra traffic affects this job. Assign cores to input workers after reserving CPU time for launch and communication threads. Eight processes each creating as many workers as there are cores on the node can turn a GPU experiment into a test of the host scheduler.
+
+\subsection{A Collective Test Before Training}
+
+Build the tests for the library in the image. NVIDIA distributes \texttt{nccl-tests} \cite{engNCCL}. AMD maintains \texttt{rccl-tests} in the ROCm systems repository \cite{engRCCL}. Use the respective build directory. In the second command assume MPI support was enabled and the scheduler's MPI launcher starts one rank per GPU with eight ranks on each node.
+
+\begin{lstlisting}
+./build/all_reduce_perf -b 8 -e 256M -f 2 -g 8
+mpirun -np 16 -N 8 ./build/all_reduce_perf \
+  -b 8 -e 256M -f 2 -g 1
+\end{lstlisting}
+
+The first command uses eight devices in one process. I also run eight processes on that node before comparing with the two-node result. The process layout changes the submission and transport costs. Check the correctness columns before interpreting the bandwidth. Repeat with \texttt{all\_gather\_perf} and \texttt{reduce\_scatter\_perf} for a sharded run. For routed experts run \texttt{alltoall\_perf} where supplied and then replay the uneven send counts from Chapter~\ref{cr:placement}. Equal messages alone cannot expose a destination receiving most of the photographs.
+
+Add the payload sizes that occur in your trace. Design A has $11{,}798{,}528$ parameters per block including the two normalisation vectors. A full FP32 block occupies about 45 MiB. The tied $65536$ by $1024$ table occupies 256 MiB. A sweep that stops at 16 MiB leaves both cases unmeasured. A DDP bucket can have a different size from either tensor. Record the actual buckets and the datatype on the wire.
+
+If a single node is slow, identify the slow device pairs and the selected transport before changing the inter-node configuration. If every node is fast by itself, test pairs within and across racks. Compare the per-interface counters with the rank-to-interface map during the same interval. A full-rate result on one interface can coexist with idle interfaces elsewhere. I enable detailed communication logging for a short diagnostic and remove it for the timed run.
+
+\section{The First NVIDIA Run}\label{eng:nv}
+
+Start with a CUDA build of PyTorch and a matching NCCL installation. In an allocation of eight H100 SXM devices, I would run the small model first to check placement, then design A with a fixed context. Execute the commands separately. The first command selects a local rendezvous automatically for a single node \cite{engRun}.
+
+\begin{lstlisting}
+torchrun --standalone --nproc-per-node=8 code/pretrain.py \
+  --device gpu --steps 4 --log-every 1
+
+torchrun --standalone --nproc-per-node=8 code/pretrain.py \
+  --device gpu --design A --bf16 --length 2048 \
+  --micro 2 --accum 12 --steps 120 --warmup 10 --log-every 10
+\end{lstlisting}
+
+The second command allocates 16 rows per forward call across the node. Twelve calls give 192 rows, or 393,216 targets per update. At 120 updates it processes 47,185,920 targets. Both commands generate timing inputs. To train on text append the following arguments to the second command after preparing the two files. The training file requires at least 47,185,921 identifiers. Use a new checkpoint directory for each independent trial.
+
+\begin{lstlisting}
+--data /data/run17/train.npy --valid /data/run17/valid.npy \
+--revision run17-v1 --checkpoint /shared/run17 --save-every 60
+\end{lstlisting}
+
+The program applies AdamW with $(\beta_1,\beta_2)=(.9,.95)$, weight decay .1 and a peak learning rate of $.0003$. It ramps the rate linearly for ten updates in this example and holds it fixed thereafter. The norm bound is one. These choices let you repeat a short engineering comparison. For a full training schedule, establish the rate and decay horizon using Chapter~\ref{systems}. The trial has only 120 updates. It cannot establish the best rate for the last trillion tokens.
+
+The program keeps parameters in FP32 and uses BF16 autocasting where supported. An autocast context says little about the byte count of a gradient all-reduce. In the DDP example the leaf gradients are FP32. Measure the payload before estimating a saving from a lower precision communication policy. When comparing FP8 against this run, include the cost of forming the scales and converting the inputs. Retain the BF16 control for a replay of high-loss batches.
+
+\subsection{The Second Node}
+
+The following script assumes a Slurm allocation with the same number of visible GPUs on each node, the book directory mounted on all nodes, and one Python environment active per node. The scheduler runs one launcher per node. The launcher starts one worker per GPU. Starting eight launchers per node with the same command would attempt to start 64 workers there \cite{engRun,engSlurm}.
+
+\lstinputlisting{code/launch.sh}
+
+For two nodes with eight GPUs each, use the first host as the rendezvous address and an unused port assigned to the job by the site. Set \texttt{MASTER\_PORT} to that value in the submitting shell. The commands assume the full allocation is used in node-list order. For a subset, take the address and count from that step's node list.
+
+\begin{lstlisting}
+export GPUS_PER_NODE=8
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" \
+  | head -n 1)
+export MASTER_PORT
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 \
+  --gpus-per-node=8 --kill-on-bad-exit=1 \
+  bash code/launch.sh --design A --bf16 --length 2048 \
+  --micro 2 --accum 6 --steps 120 --warmup 10 --log-every 10
+\end{lstlisting}
+
+The number of replicas has doubled and $K$ has fallen from twelve to six. Keeping twelve would have doubled the training batch. Measure the first and second node separately as well as together. If the single-node times differ, compare the slower node's file path, device clocks and collective test with the first one before assigning the difference to the fabric.
+
+A site with a different launcher can start the final Python command from the script once per node, substituting its own node index and count. In either case require the first collective to return the sum of $1,\ldots,R$, which is $R(R+1)/2$. For sixteen ranks the answer is 136. This small integer test catches mistakes in the group used by the worker. It says nothing about sustained bandwidth.
+
+\section{The First AMD Run}\label{eng:amd}
+
+Now reserve eight MI300X accelerators. Use a ROCm build of PyTorch compiled for the devices in the reservation. Before launching, check that \texttt{torch.version.hip} is populated and that the runtime sees all eight devices. An installation with a CUDA build of PyTorch and a working \texttt{rocminfo} can still fail at this point.
+
+PyTorch on ROCm uses the \texttt{torch.cuda} interface. The distributed backend name in this program is \texttt{nccl} on both GPU builds \cite{engHIP}. On the AMD build the collective implementation is RCCL. Changing a device string in Python cannot turn a CUDA-only extension into a HIP kernel. The decoder here calls PyTorch's scaled dot product attention. Use a trace to find which implementation was selected for your head dimension, dtype, mask and sequence length.
+
+\begin{lstlisting}
+python3 -c 'import torch as t; print(t.version.hip,
+    t.cuda.device_count(), t.cuda.get_device_name(0))'
+
+torchrun --standalone --nproc-per-node=8 code/pretrain.py \
+  --device gpu --design A --bf16 --length 2048 \
+  --micro 2 --accum 12 --steps 120 --warmup 10 --log-every 10
+\end{lstlisting}
+
+The choice of two rows per device gives you a direct comparison with the NVIDIA trial. To see whether the additional memory helps, repeat with $(b,K)=(3,8),(4,6),(6,4)$ wherever they fit. All four trials have $bK=24$. A larger matrix can yield more work per second while the number of calls to the Python dispatcher falls. A larger local batch can also exhaust the memory needed by a fast attention kernel. Record both the kernel and the time.
+
+The RCCL guide \cite{engRCCL} describes direct links between pairs of devices on an eight-accelerator MI300X system. A two-device test uses only a subset of those links. I would repeat the full eight-device collective test before projecting network demand from pairwise bandwidth. On two AMD nodes run the same Slurm launch with the ROCm environment on both hosts. Verify that the addresses of the network devices used by RCCL match the placement you tested. A network tuning value copied from a machine with a different number of adapters has no reason to be optimal here.
+
+\subsection{An Experiment on Sharding}
+
+For a second trial increase the model to E and start with one row per GPU and recomputation. On a single node compare the following command with a run omitting \texttt{--shard}, provided the unsharded state fits. For a first attempt at a larger model I would use short runs to measure allocation, then increase the number of updates after verifying one save and restore.
+
+\begin{lstlisting}
+torchrun --standalone --nproc-per-node=8 code/pretrain.py \
+  --device gpu --design E --bf16 --length 2048 \
+  --micro 1 --accum 24 --steps 12 --warmup 2 --log-every 2 \
+  --shard --recompute
+\end{lstlisting}
+
+For two eight-device nodes substitute the following Slurm step, keeping the address and port setup from the previous section. The example assumes consecutive blocks of eight global ranks occupy consecutive nodes. Verify this assumption from the per-rank host names before interpreting it as local sharding.
+
+\begin{lstlisting}
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 \
+  --gpus-per-node=8 --kill-on-bad-exit=1 \
+  bash code/launch.sh --design E --bf16 --length 2048 \
+  --micro 1 --accum 12 --steps 12 --warmup 2 --log-every 2 \
+  --hybrid --recompute
+\end{lstlisting}
+
+The two-dimensional mesh has rows $(0,\ldots,7)$ and $(8,\ldots,15)$. Each row partitions the model eight ways. Corresponding shards in each column belong to two replicas. The first row gathers a block within its node and so does the second. Corresponding owners must combine their contributions across nodes. The alternative \texttt{--shard} uses one group of sixteen. It halves the ideal stored state per rank again and puts some layer gathers on the inter-node fabric.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Latex,x=1.14cm,y=1.2cm]
+\foreach \j/\name in {0/First node,1/Second node}{
+  \fill[forgePurple!6,rounded corners] (-.54,-2*\j-.49) rectangle (7.54,-2*\j+.49);
+  \node[left] at (-.54,-2*\j){\name};
+  \foreach \i in {0,...,7}{
+    \pgfmathtruncatemacro{\r}{8*\j+\i}
+    \node[draw=forgePurple,fill=white,minimum size=7mm,rounded corners=1pt]
+      (p\j\i) at (\i,-2*\j){\r};
+  }}
+\foreach \i in {0,...,7}{\draw[<->,forgeBlue] (p0\i)--(p1\i);}
+\draw[<->,forgePurple] (0,.67)--node[above]{Gather a layer within one node}(7,.67);
+\node[below,forgeBlue] at (3.5,-2.57){Arrows join owners of corresponding shards.};
+\end{tikzpicture}
+\caption{One possible layout of sixteen ranks. A different global numbering can put the frequent gathers on the slower links even though the dimensions of the mesh are unchanged.}
+\end{figure}
+
+Here is the complete choice of wrapper. The program calls \texttt{fully\_shard} on each block and then on the root module \cite{engShard}. The root owns the shared input and output table. Construct the optimiser after applying the wrappers so that it sees the parameters that the training program will update.
+
+\lstinputlisting[language=Python,firstline=79,lastline=99]{code/pretrain.py}
+
+AMD reports training the 3B Instella family on 128 MI300X GPUs with 4.15 trillion tokens. The report describes within-node sharding and replication across nodes, together with BF16, FlashAttention-2 and compilation \cite{engInst}. It gives you a reason to include this layout in a comparison. To estimate the contribution of sharding, keep the kernel and compiler settings fixed when switching meshes. AMD's Primus discussion \cite{engPrimus} gives a separate starting point for a Megatron-based run. The timings of one implementation cannot be attributed to another merely because the device names agree.
+
+\section{The Memory That Determines the Batch}\label{eng:memory}
+
+Let us account for the state of this particular program. At the end of backpropagation each parameter has a four-byte value, a four-byte derivative and two four-byte Adam moments. The total is 16 bytes. Chapter~\ref{sys:precision} (Section~\ref{sys:memory}) arrives at a similar total with a different choice of formats. In the present implementation there is no second full-precision master copy. Autocast can create additional temporary low-precision arrays.
+
+\begin{center}\small
+\begin{tabular}{lrrrr}\toprule
+Design & FP32 state & Eighth & One block & Tied table\\
+& GiB & GiB & MiB & MiB\\\midrule
+A & 5.22 & .65 & 45.01 & 256\\
+D & 45.00 & 5.63 & 384.02 & 768\\
+E & 108.00 & 13.50 & 832.03 & 1024\\
+H & 1028.02 & 128.50 & 3264.06 & 2048\\\bottomrule
+\end{tabular}
+\end{center}
+
+The first two numerical columns count all four arrays. The last two count the FP32 weights alone. For example, one block of E has
+\[
+ 2d(d+128g)+3df+2d
+\]
+weights with $d=4096$, $g=8$, $f=14336$. The last $2d$ accounts for the two normalisation vectors. Multiply by four and divide by $2^{20}$ to obtain the block entry. Multiplying the complete model by sixteen and dividing by $2^{30}$ gives the first entry for E.
+
+An 80 GB H100 cannot hold the unsharded FP32 training state of E in this program. On a larger device you still have to fit the peak live allocations. For H the full state divided among eight ranks alone requires about 128.5 GiB per rank. Even if that fits a particular device, the first gathered block, its successor and the saved activations can cross the limit. H is a planning example. The supplied decoder constructs its weights on one device before sharding and offers only A through E. For large models initialise on the meta device, apply the partition, materialise local shards and initialise or load their values in the chosen distributed framework. Otherwise the unsharded initialisation can fail before the proposed savings occur.
+
+\subsection{The Peak of a Step}
+
+Measure the peak after the first complete optimiser step as well as during steady training. Adam allocates its moments on first use. A run that completes a forward and a backward pass can still fail during the update. For a failure on the first long sequence, save its length, the number of targets, the attention mask representation and the amount reserved immediately before the failed allocation.
+
+A useful estimate at time $t$ is
+\[
+ M(t)=P(t)+A(t)+G(t)+W(t)+C(t),
+\]
+where the terms denote the resident model and optimiser state, saved activations, live materialised parameters beyond their owned shards, kernel workspaces and communication buffers. Count a shared buffer once. You need $\max_t M(t)$. Adding the separate maxima of the terms gives an upper bound that can be unnecessarily large. Conversely, taking a memory reading only between updates misses $G(t)$ almost entirely.
+
+The program logs the peak allocated and reserved bytes seen by the PyTorch allocator in each window. A large difference can consist of reusable cached memory. Compare the allocator's trace with the device's process usage to identify costs outside that allocator. Neither number alone tells you how much larger a single workspace can be. I would repeat the largest planned shape after several small and large shapes have alternated.
+
+\subsection{An Allocation Visible in the Source}
+
+In \texttt{seats.Block} the keys and values are expanded with \texttt{repeat\_interleave}. For E there are 32 query heads and eight groups of width 128. With two rows and 4096 positions, the pair of expanded BF16 arrays takes
+\[
+ 2\cdot2\cdot4096\cdot32\cdot128\cdot2
+ =134{,}217{,}728\ \text{bytes}.
+\]
+The unexpanded pair takes 32 MiB. The 96 MiB difference is for one block at that shape. How many such arrays coexist depends on what the backward kernel saves. A native grouped-query attention kernel can avoid explicit copies if the selected implementation supports the layout. Compare the attention outputs and input derivatives against the original function before timing. Inspect the trace to see whether the selected implementation expands the tensors internally.
+
+At the same shape the output layer of E produces $2\cdot4096\cdot65536$ scores. At two bytes each this is one GiB. A separate FP32 copy doubles that array's size. When the peak occurs at the loss, I would first test a tiled projection and cross entropy that accumulates each row's log normaliser and the target score. A Python loop that saves every tile for backward can retain all the original scores. Verify the storage of the backward pass as well. Recomputation of the transformer blocks is less attractive if the array causing the failure is created after the last block.
+
+\section{Unequal Work on Compatible GPUs}\label{eng:mixed}
+
+Return to the additional node. Call the faster group F and the slower group S. Assume eight devices of each type and a supported collective implementation on the combined group. The following are illustrative observations for a fixed DDP workload. They are inputs to a calculation, independent of any particular GPU model. Replace them in \texttt{code/replicas.csv} with your measurements. Each time covers one forward and backward call with the final synchronisation deferred.
+
+\begin{center}
+\begin{tabular}{lrrrr}\toprule
+Group & Rows per GPU & Time (ms) & Peak (GiB) & Limit (GiB)\\\midrule
+F & 1 & 23 & 35 & 72\\
+F & 2 & 38 & 49 & 72\\
+F & 3 & 54 & 63 & 72\\
+F & 4 & 71 & 77 & 72\\
+S & 1 & 41 & 35 & 40\\
+S & 2 & 75 & 49 & 40\\\bottomrule
+\end{tabular}
+\end{center}
+
+The limits include a reserve for other allocations. The final observation in each group violates the limit and is excluded. When a shape fails without yielding a measured peak, leave it out of the file. The program enumerates measured candidates. It makes no interpolation between them.
+
+Read the table as a schedule. A device in F can work on three rows while a device in S works on one. In a single call the devices together process $8(3)+8(1)=32$ rows. If we changed the weights after that call we would be training on a batch of 32. To keep the batch at 192 we have to make $192/32=6$ calls with the parameters held fixed, adding the derivatives as we go. The rows in one call on one device constitute its \emph{microbatch}.
+
+The device in S finishes its call first in this arrangement. That may sound like an argument for giving F less work. You will then need more calls to finish the update. Let us compare the time to finish all 192 rows.
+
+For group $i$ let $n_i$ be its device count and $t_i(b_i)$ its local time. Assume a common accumulation count $K$ and an additional $c$ milliseconds for exposed communication, clipping and optimiser work. For a fixed batch $B$ the estimates are
+\[
+ K=\frac{B}{\sum_i n_i b_i},\qquad
+ t_{\rm step}=K\max_i t_i(b_i)+c.
+\]
+Require $K$ to be a positive integer. The maximum applies to the two complete local schedules when each microbatch in a group has the same duration. For a variable-duration DDP schedule with only a final synchronisation, compare the sums of local times across the calls. A maximum after every call would charge for barriers that the program never issued.
+
+Take $B=192$, $T=2048$ and $c=46$ ms. With one row everywhere we get $K=12$ and $t_{\rm step}=12\cdot41+46=538$ ms. With two rows on F and one on S the local times are close, 38 and 41 ms. We need eight calls and the step takes 374 ms. Giving F a third row makes it the slower participant at 54 ms. Six calls now suffice, giving 370 ms. Perfect equality of the local times is unnecessary. You are minimising the time to complete the fixed batch.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.018cm,y=.88cm,font=\small\sffamily]
+\foreach \row/\name/\a/\b/\c in {3/{One each}/276/492/538,1/{Three and one}/324/246/370}{
+  \node[anchor=east] at (-12,\row-.48){\name};
+  \foreach \dy/\amount/\letter in {0/\a/F,-.85/\b/S}{
+    \fill[forgePurple!75] (0,\row+\dy) rectangle (\amount,\row+\dy-.55);
+    \node[white,anchor=west] at (4,\row+\dy-.275){\letter\quad\amount};
+    \fill[ink!10] (\amount,\row+\dy) rectangle (\c-46,\row+\dy-.55);
+    \fill[forgeBlue] (\c-46,\row+\dy) rectangle (\c,\row+\dy-.55);
+  }
+  \node[anchor=west] at (\c,\row-.7){\c};}
+\draw[ink] (0,-.75)--(540,-.75);
+\foreach \x in {0,100,...,500}\draw[ink] (\x,-.75)--(\x,-.88) node[below]{\x};
+\node at (265,-1.73){Milliseconds per update};
+\end{tikzpicture}
+\caption{Local computation in purple, waiting in grey and the assumed 46 ms of additional work in blue. Both schedules consume the same 393,216 targets.}
+\end{figure}
+
+\lstinputlisting[language=Python,firstline=8,lastline=19,caption={Enumerating Feasible Microbatch Layouts Across Heterogeneous Pools}]{code/placement.py}
+
+The last line converts milliseconds to targets per second and then to the cost of one billion targets. Suppose the hourly prices per device are four units for F and two for S. The combined reservation costs 48 units per hour. For one node assume a smaller $c$ of 21 ms. Run the following commands.
+
+\begin{lstlisting}
+python3 code/placement.py
+python3 code/placement.py --pools F --tail 21
+python3 code/placement.py --pools S --tail 21
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabular}{lrrrr}\toprule
+Layout & $K$ & ms & Targets/s & Cost per billion\\\midrule
+F alone, three & 8 & 453 & 868,026 & 10.24\\
+S alone, one & 24 & 1005 & 391,260 & 11.36\\
+Both, one each & 12 & 538 & 730,885 & 18.24\\
+Both, two and one & 8 & 374 & 1,051,380 & 12.68\\
+Both, three and one & 6 & 370 & 1,062,746 & 12.55\\\bottomrule
+\end{tabular}
+\end{center}
+
+F alone wins on cost. The combined reservation wins on elapsed time if the exposed overhead for three and one stays below $453-324=129$ ms. The combined hourly rate is 1.5 times the rate of F alone. To break even on cost it would need to finish in $453/1.5=302$ ms, less than its 324 ms of local work. Faster communication alone cannot make this particular allocation cheaper.
+
+The four millisecond difference between the two best combined estimates is small. If changing the batch on F delays the first gradient bucket by more than four milliseconds without compensating overlap, the order can reverse. I would run both, alternating their order on the same allocation, and use the paired window times to decide. If the estimates disagree with the measurements, fit the missing time by layout before searching a larger set.
+
+For the last row on sixteen compatible GPU workers, append the following arguments to the Slurm launch in place of its microbatch and accumulation settings. This order assumes global ranks zero through seven belong to F. Check the printed assignment after a requeue.
+
+\begin{lstlisting}
+--micro 3,3,3,3,3,3,3,3,1,1,1,1,1,1,1,1 --accum 6
+\end{lstlisting}
+
+A second machine with only four GPUs poses a different problem. The standard \texttt{torchrun} setup assumes equal local worker counts \cite{engRun}. One feasible experiment uses four visible devices on each host and gives the remaining devices a separate job. A launcher supporting unequal counts can assign eight plus four ranks with explicit device maps. Recompute the row schedule and check every communication group. A rectangular mesh with eight columns cannot include a four-device row in the implementation above.
+
+\section{Training Across AMD and NVIDIA Partitions}\label{eng:joint}
+
+Suppose you have an AMD partition and an NVIDIA partition. First decide which dependency requires the two to communicate during an update. If the job on the first partition produces image embeddings from a frozen encoder, the second can read the embeddings from a versioned store. Give each record the image identifier, crop coordinates, encoder revision and preprocessing parameters. If you update the encoder, those embeddings immediately become stale. You must now decide how to transmit the derivatives or train in separate phases with an explicit freezing schedule.
+
+If the partitions can run independent experiments, I would train on one and use the other for evaluation or for testing changes to the recipe. If their reservations are consecutive, try moving a checkpoint at a stage boundary. Only a job that uses both partitions in the same update needs the systems to make progress together at every step. Before choosing this arrangement I would measure the time to a specified validation loss with a tested transport and compare it with the time for the independent jobs, including the wait for each allocation and the transfer of the checkpoint.
+
+\subsection{A Pipeline Boundary}
+
+A convenient place to put a cross-vendor link is between two pipeline stages. Keep the frequent tensor collectives of each stage on the local fabric. The first stage sends its final hidden state. The second returns the derivative of the loss with respect to that state. Agree on the shape, element order, precision, microbatch number and whether the tensor is replicated or partitioned at each endpoint. A shape of $[b,T,d]$ on one side and $[T,b,d]$ on the other can have the same byte count. Check the order with a tensor whose entries encode their coordinates.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Latex]
+\node[draw=forgePurple,fill=forgePurple!5,minimum width=33mm,minimum height=19mm,align=center,rounded corners] (a) at (0,0){AMD group\\Blocks $1,\ldots,k$\\Local RCCL};
+\node[draw=forgeBlue,fill=forgeBlue!5,minimum width=33mm,minimum height=19mm,align=center,rounded corners] (b) at (8.1,0){NVIDIA group\\Blocks $k+1,\ldots,L$\\Local NCCL};
+\draw[->,thick,ink] ([yshift=4mm]a.east)--node[above]{$h_k$}([yshift=4mm]b.west);
+\draw[<-,thick,ink] ([yshift=-4mm]a.east)--node[below]{$\partial\ell/\partial h_k$}([yshift=-4mm]b.west);
+\node[align=center] at (4.05,-1.62){The middle link requires a transport\\supported by both endpoints.};
+\end{tikzpicture}
+\caption{A proposed split for an untied decoder. Replicating a stage adds local reductions of corresponding parameter derivatives. A tied vocabulary table creates another dependency between the endpoints.}
+\end{figure}
+
+For a BF16 boundary tensor with $b=2$, $T=4096$ and $d=4096$, one forward transfer is $2bTd=64$ MiB. With the derivative in the same format, one microbatch requires 128 MiB in the two directions combined. Eight microbatches issue one GiB of payload per pipeline replica. At a measured rate of 25 decimal GB/s, one direction of one microbatch takes at least $67{,}108{,}864/(25\cdot10^9)=2.68$ ms before startup costs. You can overlap transfers in opposite directions on a full duplex link. Charge only the exposed portion to elapsed time, and sum the traffic of all replicas using the same adapter before promising 25 GB/s to each.
+
+The tied table in design E has $65536\cdot4096$ entries. An FP32 derivative for it occupies one GiB, as much as all eight pairs of transfers just counted. If the first stage uses the table as an embedding and the last as an output matrix, the update requires their combined derivative. Give one stage ownership and transfer the other contribution, or use a dedicated group that combines the contributions and maintains identical weights. Include the return of the new values if only one side updates them. Untying the table would change the architecture and the parameter budget.
+
+For two stages let the time spent per block per microbatch, including backward, be $a$ and $b$ on the respective devices. Suppose embedding and head work add $e$ and $h$ to the two stages. Ignoring communication and fill time, balance the stage times by solving
+\[
+ ka+e=(L-k)b+h,\qquad
+ k_*=\frac{Lb+h-e}{a+b}.
+\]
+With 32 blocks, $a=2.4$ ms, $b=1.8$ ms, $e=1$ ms and $h=5$ ms, $k_*=14.67$. At 14 blocks the stage times are 34.6 and 37.4 ms. At 15 they are 37 and 35.6 ms. The predicted cycle time improves by only .4 ms. Test both cuts with the real transfer layout. If one cut requires redistributing the activation shards, the extra exchange can decide the outcome. For unequal block costs replace the two products by measured prefix and suffix sums and enumerate feasible cuts.
+
+Hu et al.~\cite[Sec.~3.1]{engJoint} report a joint system with eight MI325X and eight H200 devices. They compare a host-forwarding approach with a device-direct mechanism. Their mixed run uses two pipeline stages and eight data replicas. The single-node controls have two stages and four replicas. They assign 15 and 17 layers to the AMD and NVIDIA stages for LLaMA-8B, and 12 and 16 for Qwen2-7B. Their reported ratios to the NVIDIA baseline are 98.2 and 94.4 percent under the paper's throughput convention \cite[Sec.~3.2]{engJoint}. The GPU counts and partitions matter when interpreting those ratios. For a purchasing comparison I would request the global targets per second, targets per GPU-hour and the cost of the two actual reservations.
+
+Kim et al.~\cite{engCCL} study a different placement of the interoperability work. Their HetCCL library combines vendor collectives with remote direct memory access between unlike GPUs. Tao et al.~\cite{engTangram} study the planning problem by enumerating model slices that can run on homogeneous groups and composing the slices into pipelines. The former addresses how operands reach a different device. The latter addresses which operands should have to make the trip.
+
+\subsection{A Reference Reduction Through Host Memory}
+
+For a small correctness trial, suppose each vendor group holds a full replica of the same model. Let $R_v$ denote the number of local replicas for vendor $v$. Accumulate local sums and reduce them within the group. A host-side exchange between leaders can add the two group sums. When the local library has already divided by $R_v$, undo that division once. Then divide by the total number of scored targets. Here is the order for one update.
+
+\begin{lstlisting}[caption={Reference Reduction Across Vendor Groups}]
+verify parameter names, shapes and bucket offsets on both sides
+N = sum_across_groups(number_of_scored_targets)
+if N == 0: skip collectively
+for bucket in agreed_order:
+    form local sum of derivatives of unnormalized losses
+    sum within each vendor group
+    wait for the producer event before reading the result
+    exchange and add the group sums using the common transport
+    distribute the resulting sum divided by N to every owner
+wait for every bucket
+combine nonfinite flags across both groups
+if finite: apply the same global clip and optimizer step
+else: skip the update on both sides and record the failed batch
+\end{lstlisting}
+
+If you use this algorithm, the derivative entering it is the derivative of a sum. The factor \texttt{world/tokens} in the supplied DDP code already implements a different convention. Applying both normalisations would shrink every update. Use a hand calculation on one scalar parameter with differently sized groups before sending a complete model.
+
+Even if the two sides receive identical FP32 gradients, the optimiser kernels can round their moment updates differently. For a reference trial choose one owner for each optimiser state and distribute the resulting weights. Then compare with independent updates starting from identical moments. At a checkpoint compare selected parameter blocks, moment norms and the loss of the same frozen batch on both partitions. Verify the behaviour when one side reports a nonfinite derivative. A step counter that advances on just one side is a failed run.
+
+Two leaders exchanging a complete FP32 gradient of E each have to send about 29.0 decimal GB per step. A 25 GB/s link in each direction needs at least 1.16 seconds for those simultaneous sends before any staging or redistribution. This is a useful reference for numerical tests. It is also a reason to study a pipeline cut or a partitioned exchange. The launcher in this chapter supplies no cross-vendor transport. I would keep CUDA and ROCm in separate jobs until the exchange, error handling and restart have been tested in the chosen runtime.
+
+\section{The Critical Path of an Update}\label{eng:profile}
+
+The most useful trace I have for a slow rank is often the trace of a different rank. Suppose rank zero enters the final reduction at 71 ms and leaves at 112 ms. Rank seven enters at 101 ms and leaves at 112 ms. At least 30 ms of the interval observed on rank zero precede the last arrival. Replacing the network cannot remove the upstream work responsible for that difference. Check how much communication was already progressing while the last rank computed. Use comparable time origins or correlate the collective identifiers before subtracting timestamps from different machines.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,x=.086cm,y=1.24cm]
+\foreach \y/\rank/\start in {2/0/71,1/7/101}{
+ \node[left] at (0,\y+.3){Rank \rank};
+ \fill[forgePurple!75] (0,\y) rectangle (\start,\y+.6);
+ \fill[forgeBlue!65] (\start,\y) rectangle (112,\y+.6);
+ \node[white] at (32,\y+.3){Upstream work};
+ \node[above,anchor=south east,inner sep=1.4pt] at (\start,\y+.6){\start};}
+\draw[ink,densely dashed] (101,.65)--(101,2.9);
+\draw[ink] (0,.62)--(112,.62);
+\foreach \x in {0,20,40,60,80,100,112}
+  \draw[ink] (\x,.62)--(\x,.52) node[below]{\x};
+\node at (56,-.23){Milliseconds since a common start};
+\end{tikzpicture}
+\caption{Blue marks time recorded inside the same collective. Counting every blue millisecond as data transfer would overstate what a faster link could save.}
+\end{figure}
+
+\subsection{A Short Trace on Each Platform}
+
+First measure without a profiler. On a single allocated GPU, capture a few calls with Nsight Systems on NVIDIA \cite{engNS} or ROCprofiler on AMD \cite{engProf}. Check the options in the installed release. The following commands illustrate the scope of a trace. They use the default small model to check that the profiler records the launches.
+
+\begin{lstlisting}
+nsys profile --trace=cuda,nvtx,osrt -o single-nv \
+  python3 code/pretrain.py --device gpu --bf16 --steps 8
+
+rocprofv3 --rccl-trace --sys-trace -- \
+  python3 code/pretrain.py --device gpu --bf16 --steps 8
+\end{lstlisting}
+
+The single-worker program initialises no collective group. To investigate a reduction, profile workers in a distributed run, put the output of each worker in its own directory and retain the host and global rank in the trace name. A useful first pair is the rank arriving last and one arriving early. Capture the same warmed updates on both. Include CPU data preparation, host-to-device copies, matrix products, attention, collective launches and optimiser work. A trace beginning at the first forward call can miss the cause of a gap that occurred while fetching that batch.
+
+The trainer times windows with a device synchronisation at each end. Its rate is the total number of distinct scored targets divided by the largest elapsed time reported by a rank in that window. It excludes checkpoint and evaluation time. Do not sum the rates printed by the ranks. Each is already a global rate. For a service-level estimate, time from the first reservation through the last committed update including compilation, evaluation, saves and retries. Divide retained targets by that elapsed time. The two measurements answer different questions.
+
+\subsection{A Sequence of Controlled Changes}
+
+Suppose a run takes 500 ms per update. Its trace attributes 180 ms of exposed work to attention. A replacement kernel halves that work while everything else stays fixed. The projected step time is $500-180+90=410$ ms and the projected throughput multiplier is $500/410=1.22$. If the 180 ms overlapped 140 ms of communication that must finish before the next operation, the joint interval changes from $\max(180,140)$ to $\max(90,140)$. Now the step takes 460 ms. The same kernel gives only $500/460=1.087$. This is why I would examine the dependency that releases the next operation.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{.25\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}\toprule
+Observation & First controlled change & Measurement to retain\\\midrule
+Gaps before input copies & Replay the same batch from local host memory, then device memory & Queue wait, copy time and time to first kernel\\
+Long attention kernels & Hold tokens fixed and vary length or mask layout & Selected kernel, pair count, peak workspace\\
+Many small matrix products & Increase rows per call and decrease accumulation & Step time, achieved matrix rate and valid targets\\
+Late gradient bucket & Compare bucket sizes and readiness order & Last launch, last completion and exposed tail\\
+Repeated layer gathers & Move the sharding boundary within a node & Bytes on inter-node links and peak live weights\\
+Uneven expert times & Replay the routing histogram with a new placement & Busiest owner, dropped assignments and loss\\
+Periodic long stalls & Stagger evaluation, staging and saves in a diagnostic & Committed targets per hour and restart time\\\bottomrule
+\end{tabularx}
+\end{center}
+
+The first row is worth doing before rewriting the input system. If the same identifiers in device memory give no improvement, reducing the number of loader workers might release CPU time without reducing throughput. If they do improve it, compare a copy from a pinned buffer with one from ordinary host memory. Then replace the cached bytes with the real decoder. A recording with a long prefix of silence might decode quickly and still yield a poor training example. Keep the distribution of accepted examples fixed across the comparison.
+
+For the backward pass vary one DDP bucket setting at a time. A smaller bucket can launch earlier at the cost of extra startups. A large bucket can keep a ready tensor waiting for the final derivative in that bucket. Inspect the sequence after warmup because the reducer can rebuild buckets. In an FSDP run the grouping of modules determines much of the collective granularity. Compare one block per group with adjacent pairs and record the peak while the next group is prefetched. Enlarging a group that barely fits can force another round of recomputation.
+
+For a compiled run, count the distinct shapes seen after warmup. A document loader that changes the shape at every update can spend time compiling specialisations. Try length buckets and charge the padded positions to each bucket. Record the useful fraction $q=N_{\rm scored}/N_{\rm allocated}$. A change that raises allocated throughput by a factor of 1.2 while reducing $q$ from .95 to .75 changes scored throughput by $1.2(.75/.95)=.947$. The ostensibly faster implementation processes fewer targets per second.
+
+\subsection{Beyond the Supplied Decoder}
+
+For design H I would first test one block at its actual hidden width, head count and context, then repeat a complete stage including the send and receive operations. An example initial layout on 64 compatible GPUs is tensor degree eight inside a node, pipeline degree two across nodes and data degree four. With one row per microbatch and 48 microbatches per pipeline, each update again consumes $4\cdot48=192$ distinct rows. The eight tensor ranks operate on the same rows. The second pipeline stage continues their computation. Neither contributes an additional factor to the data count.
+
+At 80 layers the nominal partition has 40 layers per stage. Dividing the 1028 GiB state estimate by 16 yields about 64.25 GiB per device before accounting for replicated tensors, uneven embeddings, activations or buffers. On an 80 GB device the margin can disappear. I would compare optimiser sharding across the data ranks with activation recomputation at selected layers, then try a four-stage pipeline if the first layout fails to fit. Four stages at tensor degree eight on the same reservation leave only two data replicas. To keep the batch fixed you now need 96 microbatches per replica. Account for the change in fill time and the number of transfers.
+
+NVIDIA's Megatron Core examples \cite{engMeg} supply a starting implementation for this experiment. In a matching version of the GPT training entry point the relevant layout arguments for the first trial are as follows. They are a fragment of the framework's launch configuration. The framework also needs a tokeniser, data indices, the complete architecture and an optimiser schedule.
+
+\begin{lstlisting}
+--tensor-model-parallel-size 8 --pipeline-model-parallel-size 2 \
+--sequence-parallel --micro-batch-size 1 --global-batch-size 192
+\end{lstlisting}
+
+Compare the rank map constructed by the framework with the proposed node map. With tensor degree eight, check divisibility of the query and key groups and the intermediate widths. For a routed model, expert ownership can share dimensions with the data grouping. Draw the process groups for a dense parameter and for one expert before multiplying the degrees. Chapter~\ref{cr:placement} gives an example where changing the ownership map changes the number of off-node copies even with the same selected experts. On long rows, compare a context partition against another increase in pipeline depth. Context partitioning addresses the work and memory of one long sequence. Increasing the number of stages can leave the attention problem inside a single layer unchanged.
+
+\section{A Restart Before the Long Reservation}\label{eng:restart}
+
+Suppose you have 120 updates planned and want to test an interruption after 60. Keep the planned horizon at 120 and add \texttt{--stop-at 60}. This distinction matters for a schedule indexed by the planned run length. Here is a complete smaller test with generated input. Use an empty destination for the first command.
+
+\begin{lstlisting}
+python3 code/pretrain.py --steps 4 --stop-at 2 \
+  --checkpoint pilot --save-every 2
+python3 code/pretrain.py --steps 4 \
+  --resume pilot/step-00000002 --checkpoint pilot
+\end{lstlisting}
+
+The program creates a new directory per step. The completion record appears only after all participants in the save have returned. A partial directory has no such record. Use a common file system with the required visibility and rename semantics. If a failed write leaves a partial directory, resume into a fresh output root. A manifest committed to an object store needs that store's own completion protocol.
+
+PyTorch Distributed Checkpoint can represent the model and Adam state independently of the original partition \cite{engDCP}. For the two-dimensional mesh, one complete row writes the sharded state. On restore each row reads the checkpoint using its own shard group. The global barriers prevent the other replica from starting a later update while the writer is still saving.
+
+\lstinputlisting[language=Python,firstline=105,lastline=132]{code/pretrain.py}
+
+The training order in this example is a function of the committed update and the global number of rows. There is no dropout or randomised augmentation. With either feature, save the random states or derive the random choices from the example and occurrence identifiers. If you change the worker count, compare the list of examples consumed immediately after restart. Matching a step number alone is insufficient. The example also checks the planned horizon and data revision. Test the actual source and destination software builds on a small checkpoint before relying on a transfer between vendors.
+
+The CPU control writes 513 training identifiers and a separate validation vector. It trains four updates of 128 targets and repeats the run with a save after the second. I obtained identical model tensors and Adam state on restart. The final validation loss on the three complete 32-position rows was 6.236812 nats per target. This result checks replay on the fixture. It supplies no estimate of cluster throughput or language quality.
+
+For the distributed validation set, all ranks make the same number of forward calls because the sharded model may issue collectives during each one. If the last group has fewer rows than ranks, the surplus ranks repeat a legal row and contribute zero to the sum. For three rows on two ranks this scores the first two in parallel and the third just once. Averaging the two rank means would give the third row the wrong weight. The last incomplete window is excluded explicitly by integer division.
+
+Before reserving a week, I would run one checkpoint transfer, one restart with a changed layout and a paired quality test. Let $t_i$ be the wall time of configuration $i$ to reach a fixed held-out loss, measured at a common series of target counts. If the loss first crosses the threshold between two observations, report that interval. For each interval charge the actual hours of every device group plus the storage and transfer costs. If the second node wins only for a target beyond the last observed checkpoint, the remaining decision is whether to pay for a longer pilot. The four millisecond difference between two schedules in our example cannot settle that question.

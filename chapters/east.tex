@@ -1,0 +1,95 @@
+\chapter{East Asian, Korean and South Asian Writing Systems}\label{tok:east}
+
+You are looking for the word \sampleglyph{zh} in a library catalogue. The library has sent you another edition in which the same word is written \sampleglyph{zt}. If you find one of the spellings, would you like the other returned as well? Searching the catalogue calls for matching both forms, whereas proofreading a diplomatic transcription of the second edition requires flagging every place where the first spelling slipped in.
+
+Let us inspect what survives the trip through the three probe tokenisers introduced in Section~\ref{tok:audit}. Reading down column Q in the table below, $1\,\mathrm{E}$ records that Qwen's byte-level BPE represented the Simplified spelling as a single identifier and decoded it byte for byte, whereas the Traditional spelling required three identifiers; on the same two nine-byte UTF-8 strings, Whisper's vocabulary W spent fewer positions on the Traditional form.
+
+\begin{scriptrows}
+\tableinput chapters/eastrows.tex
+\end{scriptrows}
+
+B gives $(6,160115)$ for one spelling and $(6,135566)$ for the other. How much of the word have we taught the model to share? If we simply take the intersection of the sets of identifiers, we shall include 6. I would first encode an unrelated word at the beginning of a line and again in the middle of a sentence. A marker inserted at a boundary could give us a match even if the words shared no characters.
+
+For a corpus comparison, align corresponding occurrences of the word across the two editions and record which token pieces cover lexical stems versus leading boundary markers. A shared boundary piece in a page number carries a distinct interpretation from a shared character in the name of the library; reporting overlap both with and without boundary markers, punctuation and numerals isolates which examples drive any difference.
+
+\subsection{Character Variants, Sub-Character Codes and Japanese Word Spans}
+
+A model trained on \sampleglyph{zh} and \sampleglyph{zt} can assign a distinct row to each character, share a row across corresponding variants, or retain the original rows and share an additional feature. The second choice needs an inverse if you intend to print the edition you were given. An edition tag alone suffices only where each shared form has a unique spelling within that edition.
+
+For example, consider a relation in which original characters $a$ and $b$ both map to $c$. Suppose either can occur in the same edition. Predicting $c$ and the edition leaves two possible answers. You can train a head to predict the original spelling conditional on the shared form and context. Its cross entropy estimates the price of the distinction. Compare this head with a classifier given the same context but denied the shared form. The difference estimates the predictive value of the proposed correspondence for that classifier.
+
+Xu et al.~\cite{uni} use the Unihan database to group characters in Chinese and Japanese. Their coarse prediction task asks for the group before the training proceeds to the original character identities. This gives you a way to test the correspondence without committing the final output to the merged inventory. A useful control partitions the characters at random while preserving group sizes and approximately matching frequencies. Otherwise a coarse task with many frequent answers can appear helpful merely because it is easy early in training.
+
+ChineseBERT \cite{cbert} supplies glyph and pinyin information alongside the character. A glyph can expose a shared component even if the vocabulary treats two characters as unrelated identifiers. For a replication I would render each character in several typefaces. Hold out one family of typefaces and one set of characters, and cross the two splits. This distinguishes recognition of a familiar form in a new font from inference about a character absent from training. For the latter test the classifier needs a means of constructing a representation of the held-out character.
+
+A pronunciation feature raises a different question. Some characters have several readings. An annotation program allowed to read the entire sentence may choose the reading on the basis of a later word. In a bidirectional encoder that word may already be visible. In a causal model the reading of the current character can then reveal the continuation. Recompute the feature on a succession of prefixes and compare it with the stored feature at the end of each prefix. Count disagreements separately on ambiguous characters. For a causal experiment you can supply the set of readings and let the model infer the appropriate one from its prefix.
+
+\subsection{Pronunciation and Stroke Codes Below the Character}
+
+Si et al.~\cite{sch2} first encode Chinese characters through a pronunciation or stroke-shape sequence so a subword learner can merge recurring sub-character patterns even when individual host characters are rare.
+
+Let $r$ be a pronunciation and let $n_r$ characters share it. Appending a disambiguation index in $\{1,\ldots,n_r\}$ permits inversion if the pronunciation and index fields can be parsed uniquely. A fixed binary representation of that index needs $\lceil\log_2 n_r\rceil$ bits for $n_r>1$. If you discard the index to make a homophone substitution invisible, the model can gain robustness to noisy input and lose the ability to transcribe exactly the same distinction. Report both the answer accuracy under substitutions and the transcription errors on clean text.
+
+The experiment on Chinese word segmentation (CWS) in Table 5 of Si et al.\ is useful because the change can be made at three different starting points. The entries are their seven-task averages.
+
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Initial representation & Without CWS & With CWS & Change\\\midrule
+Subword & 65.21 & 64.91 & $-.30$\\
+SubChar-Wubi & 66.04 & 65.80 & $-.24$\\
+SubChar-Pinyin & 65.88 & 66.04 & $+.16$\\\bottomrule
+\end{tabular}
+\end{center}
+
+The difference between the changes in the last two rows is $.40$. If the effect of supplying word boundaries were an additive constant independent of the code, its estimate would be the same in the two rows up to estimation error. To judge the size of that error, I would repeat the four runs with paired samples and estimate the difference of changes for each seed. Variation across the seven tasks answers a different question.
+
+\subsection{Representable Entity Spans in Unspaced Japanese Text}
+
+In \sampleglyph{jp}, Q produces four identifiers for four scalars, with one cut falling at byte offset eight, two bytes into the third scalar. If a sequence-labelling script pairs four word tags with four token identifiers by coincidence of length, its supervision on the final two characters is misaligned; explicit byte-span projection exposes that error before training begins.
+
+Let a gold named entity occupy the half-open byte interval $[a,b)$ of the source text, and suppose a tagger selects only contiguous sequences of complete tokens. Under a reversible tokeniser with contiguous byte spans, the entity is representable if and only if both $a$ and $b$ fall on token boundaries. Across $N$ gold mentions of which $m$ satisfy boundary alignment, exact-span recall cannot exceed $r=m/N$, bounding F1 by $2r/(1+r)$ ($0.889$ when $m=80$ and $N=100$) unless the head also predicts intra-token character offsets.
+
+Fujii et al.~\cite[Table~1]{jsr} varied the morphological analyser preceding Japanese BPE vocabulary fitting; each entry below averages five runs.
+
+\begin{center}
+\begin{tabular}{lrr}\toprule
+Analyser & MARC-ja accuracy & Named entity F1\\\midrule
+None & 95.4 & 62.9\\
+MeCab & 95.4 & 83.7\\
+Juman++ & 95.5 & 85.1\\\bottomrule
+\end{tabular}
+\end{center}
+
+Document-level sentiment accuracy on MARC-ja barely moves across pre-tokenisers, whereas named-entity F1 jumps by over twenty points once morphological pre-segmentation prevents BPE merges from straddling entity boundaries. Always evaluate both on the intersection of spans representable by all candidate tokenisers and on the full test set, and track how often longer compound tokens subsume shorter words in corpus frequency counts, as analysed on Japanese Wiki-40B by Yamaguchi et al.~\cite{jsub}.
+
+\subsection{Word Vocabularies with Byte Fallback}
+
+A word-level vocabulary avoids \texttt{<unk>} when paired with UTF-8 byte fallback: if fraction $u$ of word tokens fall back to a mean of $b$ bytes while covered words take one position, mean fertility (excluding separators) is $1+u(b-1)$, jumping from $1.22$ to $1.88$ at $b=12$ when out-of-vocabulary rate $u$ rises from $0.02$ on training text to $0.08$ on newly issued route identifiers. Shimizu et al.~\cite[Table~2]{jpw} compare morphological word vocabularies (\texttt{jieba}, \texttt{MeCab}) plus byte fallback against SentencePiece Unigram on a 1B Llama~3.2 backbone across vocabularies of 10K, 50K and 100K in English, French, Chinese and Japanese, observing higher mean task accuracy for word-plus-byte fallback in eleven of twelve cells (all except English at 10K). Test fallback rates on newly coined identifiers stratified by date, comparing runs both at fixed token steps and at fixed document exposure.
+
+\section{Hangul Decomposition, Kana Width and Speech Transcripts}\label{tok:korean}
+
+Consider the two Korean rows in the East Asian probe table above, both rendering \sampleglyph{kr}. The first stores three precomposed Hangul syllable scalars (9 UTF-8 bytes), whereas the second applies canonical NFD decomposition into three, three and two jamo scalars respectively (8 scalars, 24 UTF-8 bytes), while retaining three extended grapheme clusters under UAX~29 rules GB6 through GB8~\cite{useg}.
+
+When evaluating an automatic speech recogniser, two transcripts that sound identical and print identically on screen can fail naïve string comparison solely because reference and hypothesis disagree on Hangul composition. In our probe table, W emits 24 byte tokens and preserves NFD (\texttt{E}), Q compresses the word to three syllable tokens and normalises to NFC (\texttt{C}), and B emits an unknown-token failure (\texttt{X}) on one jamo, an error reproducible with the microphone unplugged by passing the reference transcript alone through the text encoder and decoder.
+
+\subsection{Arithmetic Bijection Between Precomposed Syllables and Jamo}
+
+For the initial syllable \texttt{U+D55C}, subtracting the Hangul syllable base \texttt{0xAC00} gives decimal $10{,}588$. Across 21 medial vowels and 28 trailing jongseong options (including zero for an open syllable), integer division by $21\times 28=588$ yields leading index $18$ and remainder $4$, whose division by $28$ gives medial index $0$ and final index $4$, producing the jamo sequence
+\[
+ \texttt{1112}\quad \texttt{1161}\quad \texttt{11AB},
+\]
+obtained by adding $18$ to \texttt{0x1100}, $0$ to \texttt{0x1161}, and non-zero $4$ to \texttt{0x11A7}; the exact inverse evaluates $\bigl((18\times 21 + 0)\times 28 + 4\bigr)+\texttt{0xAC00}$ across the 11,172 modern precomposed syllables~\cite{unorm}. Measure NFC versus NFD byte lengths on both speech transcripts and text shards before joint multimodal training so a silent encoding mismatch does not split identical spoken words into disjoint token IDs.
+
+\subsection{Morpheme Boundaries Inside Korean Eojeols}
+
+A whitespace-delimited Korean \emph{eojeol} combines a lexical stem with agglutinative case or verbal endings whose surface fusion can alter stem letters. Lee et al.~\cite[Table~3]{korm} compare plain BPE against surface morpheme segmentation (MoA) and base-form restoration with boundary markers (MoB): KorQuAD reading-comprehension F1 climbs from $65.07$ to $66.35$ to $69.33$, whereas NSMC sentiment accuracy peaks at $86.07$ under MoA versus $85.73$ under MoB. Whenever base-form lemmatisation alters surface characters, maintain an invertible span map back to raw surface characters so extractive span predictors and unknown proper nouns never lose character fidelity.
+
+\subsection{Halfwidth Kana, Voicing Marks and UTF-16 Byte Merges}
+
+Halfwidth katakana \sampleglyph{kana} (\texttt{FF76 FF9E}) maps under B's compatibility normaliser to fullwidth \texttt{30AB} plus combining dakuten \texttt{3099} (\texttt{K}), while fullwidth \sampleglyph{hw} collapses to ASCII \texttt{A1}. Spoken transcripts ignore glyph width, whereas document-layout tasks treat width as the target feature; store both normalised spoken transcripts and diplomatic surface strings when training audio-visual document models.
+
+Finally, Kim et al.~\cite{bb16} fit byte-level BPE over little-endian UTF-16 rather than UTF-8 inside a multilingual speech recogniser. Across $a$ ASCII scalars, $b$ three-byte UTF-8 BMP scalars (covering CJK and Indic scripts) and $c$ four-byte supplementary scalars, raw pre-merge byte lengths satisfy
+\[
+ B_8=a+3b+4c,\qquad B_{16}=2a+2b+4c,
+\]
+saving $b-a$ pre-merge bytes ($220$ versus $260$ at $a=30,b=70,c=5$) and cutting Chinese speech-decoding steps by roughly $10\%$ in their experiments, provided beam search buffers trailing odd bytes and unpaired UTF-16 high surrogates rather than substituting replacement characters mid-beam.

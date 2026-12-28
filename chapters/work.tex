@@ -1,0 +1,276 @@
+\chapter{Problems and Worked Solutions}
+You can try the problem on the free seat as soon as you have worked through the booking log. For the problems that refer to a design by letter, use the dimensions in Table~\ref{counts}. I would write down what is being sampled before calculating an average. Picking a token at random and picking a document at random give different answers to the problem on unequal lengths.
+
+\section{A Noisy Drawing}
+In Chapter~\ref{first} let the supplied image show the wrong seat as free independently with probability $p=0.1$. The correct side remains equally likely to be left or right. Calculate the best loss at the answer and the gain over the blind control. Then suppose that the training program silently swaps all images.
+
+\subsection*{Solution}
+Let $L$ mean that the left seat is free and $D$ that the drawing shows it free. There are two ways to see this drawing. The seat was free and the drawing is correct, with probability $(1/2)(0.9)$, or it was taken and the drawing is wrong, with probability $(1/2)(0.1)$. Their sum is $1/2$. Hence
+\[
+ \Pr(L\mid D)=\frac{\Pr(L\cap D)}{\Pr(D)}
+ =\frac{(1/2)(0.9)}{1/2}=0.9.
+\]
+The same calculation applies to the right seat. For a given drawing the least expected loss is the entropy of these conditional probabilities,
+$-0.9\log(0.9)-0.1\log(0.1)=0.32508$ nats, a saving of $0.36806$ nats over guessing. For the four-target mean, divide this saving by four.
+
+An exchange applied consistently at training and test time replaces $p$ by $1-p$. Entropy is unchanged. If the exchange occurs only at training time, the optimal trained model incurs $-0.9\log(0.1)-0.1\log(0.9)=2.08286$ nats on ordinary images. A useful diagnostic is to evaluate both a known orientation and its exchange. A system trained with the wrong convention may have an excellent validation loss if the same loader prepared both splits.
+
+\section{A Packed Boundary}
+Two rows, each consisting of one start marker, three ordinary tokens and one end marker, are concatenated. The model predicts the next token at every available position. Count the valid predictions and the allowed query-key pairs if both complete rows remain in the input and cross-row attention is forbidden.
+
+\subsection*{Solution}
+Each row gives four predictions. In the concatenation the apparent ninth prediction goes from the first end to the next start. Mask it. Each full row permits $5(6)/2=15$ pairs, so there are 30 pairs. Omitting the two end queries after shifting each row separately leaves eight queries with $2(4)(5)/2=20$ pairs. The end tokens are still present as targets. A single triangular mask over all ten inputs would evaluate 55 pairs and introduce 25 unwanted dependencies.
+
+\section{A Vocabulary Expansion}
+In design A add 16,384 vocabulary entries, retaining tied weights and holding the total parameter count fixed. Reduce the feedforward width uniformly in all blocks. Find the exact width reduction before rounding and a sufficient reduction in multiples of 128.
+
+\subsection*{Solution}
+The new vocabulary costs $16384d$. A reduction $\Delta f$ saves $3Ld\Delta f$. Thus $\Delta f=16384/72=227.56$ to two decimals. The next allowed reduction is 256, leaving width 2560. This saves an extra $(72\cdot256-16384)1024=2{,}097{,}152$ parameters. Check the resulting byte coverage and output cost on both languages before choosing the new vocabulary.
+
+\section{Unequal Sequence Lengths}
+Half the examples have 1024 positions and half have 8192. Compare the true mean number of causal pairs per token with the estimate obtained by substituting the mean length.
+
+\subsection*{Solution}
+There are 9216 positions for every pair of examples. The true average is
+\[
+ \frac{1024(1025)+8192(8193)}{2(9216)}
+ \simeq3698.28.
+\]
+Substitution gives $(4608+1)/2=2304.5$. To see the source of the discrepancy, choose a document uniformly and let $T$ be its length. Divide the expected number of pairs per document by the expected number of tokens per document. Subtract the estimate obtained from a document of mean length.
+\[
+ \frac{\mathbb E[T(T+1)]}{2\mathbb E T}
+ -\frac{\mathbb E T+1}{2}
+ =\frac{\mathbb E[T^2]-(\mathbb E T)^2}{2\mathbb E T}
+ =\frac{\operatorname{Var}(T)}{2\mathbb E T}.
+\]
+A token chosen uniformly from the collection is eight times as likely to come from the long document as from the short one. Grouping similar lengths together reduces padding. It leaves the number of pairs inside each document unchanged.
+
+\section{An Empty Rank}
+Three workers have loss sums $0,6,15$ over $0,2,10$ valid positions. The distributed runtime averages gradients over the three workers. Specify the scalar each worker should differentiate.
+
+\subsection*{Solution}
+The loss we want is $(0+6+15)/(0+2+10)=21/12$. Suppose we let each worker divide its sum by 12. The runtime would add the resulting derivatives and divide once more by the number of workers. We can cancel this last division by multiplying each local sum by $3/12$ before differentiating. The scalars are then $0,1.5,3.75$. Their average is 1.75, as required.
+
+The empty worker has no local mean. It can still construct a differentiable zero by summing an empty slice of its logits and take part in the collective operation. If there are no targets anywhere, the denominator itself vanishes. Skip the update consistently on all workers, including the optimiser counters. Merely setting the derivatives to zero could still change parameters through momentum or weight decay.
+
+\section{A Video Budget}
+A four-second clip at eight sampled frames per second supplies 196 patches per frame. Pool consecutive pairs of frames and each two-by-two square of a 14 by 14 grid. Append 256 text tokens. Calculate the change in the number of decoder positions and the ratio of full causal pair counts.
+
+\subsection*{Solution}
+Before pooling there are $32(196)+256=6528$ positions. Afterwards there are $16(49)+256=1040$. The ratio of pair counts is $6528(6529)/(1040(1041))$, about 39.4. The decoder's projection cost falls by a factor of only $6528/1040$, about 6.28. If pooling follows the visual encoder, its input size remains unchanged. A frame containing a digit for one eighth of a second can lose its identity in the temporal average. Evaluate those events separately.
+
+\section{A Sparse Batch}
+For N suppose one dispatch contains 8192 tokens. It routes eight ways among 512 experts. Under uniform independent choices across tokens, work out the mean and standard deviation per expert. A fixed buffer holds 144 rows per expert. Can an estimate for one expert guarantee no overflow in the whole layer?
+
+\subsection*{Solution}
+Fix an expert. Its chance of being included in a uniformly chosen set of eight distinct experts is $8/512=1/64$. Inclusion on different tokens is independent by assumption. The number of rows it receives is therefore binomial with mean $8192/64=128$ and variance $128(63/64)=126$. The standard deviation is about 11.22 rows.
+
+The buffer ends $(144-128)/\sqrt{126}=1.43$ standard deviations above the mean. Even if the overflow probability of a particular expert were only 0.003, adding this bound over 512 experts would give 1.536, which tells us nothing beyond the fact that a probability is at most one. Multiplying the probabilities of no overflow would require independence between experts. Each token selects a fixed number, so selecting one expert affects the chances of selecting another. I would record the largest load in each dispatch and estimate the fraction of dispatches for which it exceeds 144.
+
+\section{A Checkpoint Decision}
+A new model improves identifier accuracy by four points on one publisher and loses two points on another. The validation set contains equal numbers from each. The deployment fraction of the first publisher is unknown. Determine when the new model wins.
+
+\subsection*{Solution}
+At fraction $w$ the gain in percentage points is $4w-2(1-w)=6w-2$. It is positive for $w>1/3$. If plausible fractions range from 0.2 to 0.8, the gain ranges from $-0.8$ to $2.8$ points even before sampling error. Obtaining the deployment mixture could change the decision without another training run.
+
+
+\section{A Distillation Cache}
+A teacher assigns probabilities $(0.6,0.3,0.09,0.01)$ to four tokens. A student assigns $(0.6,0.3,0.01,0.09)$. You store just the teacher's two largest entries and the remaining mass. Calculate the divergence visible in this cache and the divergence on the full vocabulary. What if the answer is always one of the two rare tokens?
+
+\subsection*{Solution}
+Both coarsened distributions are $(0.6,0.3,0.1)$. The cache reveals zero divergence. The full divergence in nats is
+\[
+ 0.09\log9+0.01\log(1/9)=0.08\log9\simeq0.17578.
+\]
+On the restricted alphabet the two distributions become $(0.9,0.1)$ and $(0.1,0.9)$ after normalisation. Their divergence is ten times as large because the discarded category had mass 0.1. A teacher cache adequate for predicting common prose can therefore be useless for choosing between two rare identifiers.
+
+\section{The Price of an Additional Drawing}
+A text decoder currently sees 2048 positions per example. You prepend 256 visual positions and leave the text unchanged. For design A calculate the increase in the attention products alone. An engineer proposes charging the visual positions the average cost of the original text positions.
+
+\subsection*{Solution}
+The matrix work rises in proportion to $2304/2048=1.125$. The pair count rises by the factor
+\[
+ \frac{2304(2305)}{2048(2049)}\simeq1.266.
+\]
+The additional pairs include every old text query reading each new visual position. There are $2048(256)$ such pairs and $256(257)/2$ pairs within the visual prefix for causal attention. Multiplying their sum by $12Ld$ gives the additional training operations in the attention products. With a fully visible prefix, replace the second summand by $256^2$. In either case charge the encoder separately.
+
+\section{A Change in the Number of Workers}
+Four ranks each score 1024 positions on one document per rank. In a given projection every position has variance one. Within each document take the correlation to be 0.01 and assume independence across documents. What happens to the variance of the gradient mean if eight ranks process the same four documents in halves?
+
+\subsection*{Solution}
+The variance is $[1+1023(0.01)]/4096=11.23/4096$ in both layouts. Splitting a document leaves all its covariance terms in the sum. If the eight halves instead came from eight independent documents of 512 positions, the variance would be $6.11/4096$ under the same correlation model. This second change concerns sampling.
+
+\section{Calibration Across Workers}
+In one confidence bin each worker scores 100 labels with confidence 0.8. The first gets 70 right and the other gets 90 right. Calculate the calibration error in the combined sample and the mean of the two local errors.
+
+\subsection*{Solution}
+The sum of the predicted probabilities is 160. The number correct is also 160, so the combined error is zero. Each local error is 0.1. A worker responsible for a particular language could be hiding an error that matters in that language. Retain the counts by language when pooling them.
+
+\chapter{Programs and Reading Guide}\label{app:programs}
+\section{Reproducing the Calculations}
+Work in the repository or extracted source archive directory containing \texttt{book.tex}. The PDF builds without running the experiments. To compare your hand calculation of the loss with the trained model, begin with the following commands.
+\begin{lstlisting}
+python3 code/prediction.py
+python3 code/attention.py
+python3 code/booking.py
+\end{lstlisting}
+
+In the first program, compare the entries at the answer position before comparing the means. In the second, check the prediction after exchanging the pixels. The last program changes the relation between a row label and the position of the free seat. If the loss on the usual entries remains small, inspect the entries on which the label gives the wrong answer. These programs require NumPy.
+
+When you reach the model comparisons, run
+\begin{lstlisting}
+python3 code/fit.py
+python3 code/budget.py
+python3 code/seats.py
+python3 code/edition.py
+python3 code/check.py
+\end{lstlisting}
+The fit uses NumPy. The budget program uses the standard library and rewrites \texttt{chapters/counts.tex}. The programs for the seating plans and editions require PyTorch with RMS normalisation and scaled dot product attention. The edition program prints the scores of the rule that predicts the missing combination before it trains any model. If you retain just the withheld column you will miss the distinction discussed in Section~\ref{lab}.
+
+The last program requires both numerical packages. It executes the inline Python examples from the data, systems and multimodal chapters and checks the computed results. Run it only on a trusted copy of the source since it executes code in the manuscript.
+
+The initialisation seeds identify the reported runs. Different library versions and floating point implementations can produce different last digits. The restart assertion compares two executions in the same process. It assumes the deterministic CPU operations used by this small model. For a distributed restart see Section~\ref{sys:recovery}.
+
+\section{Data and Research Programs}
+The 48 links in Chapter~\ref{d:catalog} are also in \texttt{code/datasets.csv}. The field \texttt{access\_or\_form} describes what the link supplies. For the three input experiments and the frontier mathematical verification suite run
+\begin{lstlisting}
+python3 code/pipeline.py
+python3 code/shards.py
+python3 code/media_input.py
+python3 code/frontier_checks.py
+\end{lstlisting}
+The first two read the included JSON records. The third creates and decodes its own media with Pillow, NumPy and the Python wave module. The fourth deterministically verifies rank-priority BPE, Unigram EM, DoReMi group DRO, Newton-Schulz orthogonalisation, RMSNorm inverse-norm gradient scaling, associative parallel prefix scans, global-batch MoE load balancing, exact quantile router balancing, looped survival-gate Gibbs equilibrium, pre-emptive margin-ratio replay selection, speculative decoding rejection invariance, tensor-parallel RNG-seed rank collapse and DAPO token-level RL normalisation. To substitute a published Parquet shard for the records of the first program, install PyArrow and follow Section~\ref{d:feed}.
+
+The command \texttt{make check} includes these experiments, the segmentation checks and the numerical comparisons in the chapters on data selection, attention, cluster placement and multimodal learning. Install the Python package \texttt{regex} for the cluster matcher. The longer paired experiment is available separately as \texttt{make experiment}. The accompanying README gives the additional steps for repeating measurements with the original tokeniser files.
+
+\section{Cluster Experiments}
+Start with \texttt{python3 code/check\_pretrain.py} for the CPU controls of Chapter~\ref{eng:run}. The test checks sample assignments, compares derivatives, reads the example streams and repeats the last two updates from a saved checkpoint. The commands for the two accelerator platforms appear in Sections~\ref{eng:nv} and \ref{eng:amd}. The Slurm wrapper is \texttt{code/launch.sh}. Run \texttt{python3 code/placement.py} to enumerate the example partitions. Replace the illustrative measurements in \texttt{code/replicas.csv} with your own before planning a reservation.
+
+\section{Experiments on a Training Run}
+For Chapter~\ref{rd:reverse} use \texttt{code/calculus.py} and \texttt{code/depth.py}. The following commands reproduce the paired runs, their evaluation and the interventions. The directory \texttt{runs} must be new when you start the first command. To use the saved checkpoints, extract the companion archive and begin with the second command.
+\begin{lstlisting}
+python3 code/trial.py --save runs
+python3 code/quality.py runs
+python3 code/evidence.py
+python3 code/intervention.py
+\end{lstlisting}
+Compare the two CSV files in \texttt{runs} with the files of the same names in \texttt{code}. The evidence program uses the archived rows and verifies the corpus digest. The intervention program trains four fresh models on the seating plans.
+
+\section{Companion Field Guides and Open Pretraining Chronicles}\label{app:guides}
+
+Open pretraining playbooks, hardware-software co-design blueprints and unfiltered cluster logbooks complement the derivations in this monograph with platform-specific configuration recipes and historical failure traces:
+\begin{itemize}
+\item \textbf{Open Playbooks and Systems Scaling Textbooks.} For end-to-end dense and sparse GPU workflows, pair Hugging Face's \emph{Smol Training Playbook}~\cite{smolplay} (data curation, early-signal evaluation, mid-training and post-training ablations behind SmolLM3~\cite{smollm3}), \emph{Ultra-Scale Playbook}~\cite{ultrascale} ($4{,}000+$ 5D-parallelism GPU memory and overlap experiments), and \emph{Ultimate MoE Training Handbook}~\cite{moehandbook} (router precision, \texttt{MaxVio} load control, \texttt{all\_to\_all} overlap and sparse RL) with Stas Bekman's \emph{Machine Learning Engineering Open Book}~\cite{stasbook} (Slurm, NCCL, filesystem I/O and fault debugging) and Stanford's \emph{CS336: Language Modeling from Scratch}~\cite{cs336}. For TPU pod topologies, roofline arithmetic, ICI torus collectives and JAX sharded-matrix notation, consult Google DeepMind's \emph{How to Scale Your Model}~\cite{scalingbook} alongside Google Research's \emph{Deep Learning Tuning Playbook}~\cite{tuningplaybook} for controlled hyperparameter experiment design.
+\item \textbf{Open-Weight Lab Suites from Ai2, Mistral and Google DeepMind.} The Allen Institute for AI documents a complete open model lifecycle across \emph{OLMo}~\cite{olmo1}, \emph{OLMoE}~\cite{olmoe}, \emph{OLMo~2}~\cite{olmo2}, \emph{Olmo~3}~\cite{olmo} and \emph{T{\"u}lu~3}~\cite{tulu3}, releasing intermediate checkpoints, Dolma/Dolmino data curricula, scalable MoE kernels in \emph{OLMo-core}~\cite{crolmo}, and executable ablation scripts in the \emph{OLMo Cookbook}~\cite{olmocookbook}. Mistral AI's technical reports trace sliding-window attention and rolling KV buffers (\emph{Mistral~7B}~\cite{mistral7b}), open-weight top-$2$ sparse routing (\emph{Mixtral of Experts}~\cite{mixtral}), native variable-aspect-ratio 2D-RoPE vision encoding (\emph{Pixtral~12B}~\cite{pixtral}), pure-RLVR reasoning without teacher trace distillation (\emph{Magistral}~\cite{magistral}), and iterative pruning with cascade distillation for $3\text{B}\text{ to }14\text{B}$ edge models (\emph{Ministral~3}~\cite{ministral3}, alongside the \emph{Mistral Documentation and Cookbook}~\cite{mistralguide}). Google DeepMind's \emph{Gemma~2} and \emph{Gemma~3} reports~\cite{gem,gem3} detail interleaved local-global attention schedules and logit distillation for compact open checkpoints.
+\item \textbf{Hardware-Software Co-Design Blueprints from DeepSeek and Chinese Frontier Labs.} Under export-constrained interconnect and HBM budgets, Chinese frontier labs have published detailed model-system co-design guides. DeepSeek's sequence spans two-zone cluster construction (\emph{Fire-Flyer AI-HPC}~\cite{fireflyer}), MLA and auxiliary-loss-free fine-grained MoEs (\emph{DeepSeek-V2/V3/V3.2/V4}~\cite{frv2,ds,frdsa,frv4,dsv41}), verifiable-reward reasoning (\emph{DeepSeekMath} and \emph{DeepSeek-R1}~\cite{grpo,dsr1}), hardware architecture reflections (\emph{Insights into DeepSeek-V3}~\cite{dsinsights}), and the production \emph{Open-Infra Index}~\cite{dsopeninfra} (\texttt{FlashMLA}, \texttt{DeepEP}, \texttt{DeepGEMM}, \texttt{DualPipe}, \texttt{EPLB} and \texttt{3FS}). Complementary blueprints cover $10{,}000$-GPU training, disaggregated MoE serving and RL at ByteDance (\emph{MegaScale}~\cite{crmega}, \emph{MegaScale-Infer}~\cite{msinfer}, \emph{DAPO}~\cite{dapo}); $18\text{T}$-token staged pretraining, gated attention and sequence-level RL at Alibaba (\emph{Qwen2.5}~\cite{qwen25}, \emph{Qwen3}~\cite{qwen}, \emph{Qwen3.8-Next}~\cite{qwen38next}, \emph{GSPO}~\cite{gspo}); KV-disaggregated serving, distributed Muon/QK-Clip and RL scaling at Moonshot AI (\emph{Mooncake}~\cite{mooncake}, \emph{Muon}~\cite{smuon}, \emph{Kimi~k1.5}~\cite{kimik15}, \emph{Kimi~K2/K2.5/K3}~\cite{kim,mkimi,kimik3}); non-premium-GPU $300\text{B}$ MoE scaling at Ant Group (\emph{Every FLOP Counts}~\cite{lingflop}); MTP and synthetic reasoning pretraining for RLVR at Xiaomi (\emph{MiMo}~\cite{mimo}); and architectural trade-offs across \emph{Skywork-MoE}~\cite{skywork}, \emph{InternLM2}~\cite{internlm2}, \emph{Yi-Lightning}~\cite{yilightning}, \emph{Step-3 / Step~3.5~Flash}~\cite{step3,step35}, \emph{LongCat-Flash}~\cite{longcat}, \emph{MiniMax-01}~\cite{minimax} and \emph{GLM-5}~\cite{glm}.
+\item \textbf{Unfiltered Run Logbooks and Instability Chronicles.} For day-by-day accounts of mid-run divergences, silent node corruptions, embedding gradient shrink and output-head norm control during multi-month runs, read Meta's \emph{OPT-175B} paper and operational logbook~\cite{optlog}, BigScience's \emph{BLOOM-176B} report~\cite{bloom}, Tsinghua and Zhipu's \emph{GLM-130B} bilingual pretraining chronicle~\cite{glm130b}, and \emph{Baichuan~2}'s multi-checkpoint stability analysis~\cite{baichuan2}.
+\end{itemize}
+
+\section{Notation for the Model Tables}
+\begin{center}
+\begin{tabularx}{\linewidth}{lX}\toprule
+Symbol & Quantity\\\midrule
+$L,d$ & Number of blocks and residual width\\
+$h,a,g$ & Query heads, head width and number of key and value groups\\
+$f$ & Intermediate width of one feedforward function\\
+$V$ & Vocabulary size, including special and padded entries\\
+$E,k$ & Experts per block and experts selected per token\\
+$T,D$ & Positions in one sequence and total positions presented\\
+$M(j)$ & Matrix parameters used when each layer selects $j$ experts\\
+$W(T)$ & Useful training operations per token at length $T$\\
+$G$ & Devices participating in one run\\
+GB, GiB & $10^9$ and $2^{30}$ bytes respectively\\\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Topic Guide}
+\newcommand{\topicline}[2]{\noindent #1\dotfill\pageref{#2}\par}
+\topicline{Accelerator memory hierarchy and CUDA Graphs}{sys:gpu}
+\topicline{Activation patching}{rd:patch}
+\topicline{Additional prediction targets}{fr:horizons}
+\topicline{AMD cluster recipe}{eng:amd}
+\topicline{Attention derivatives and numerical checks}{head}
+\topicline{Attention kernels and recomputation}{sys:memory}
+\topicline{Audio frames and page crops}{d:mediafeed}
+\topicline{Audio objectives and codecs}{mspeech}
+\topicline{Batch size and time to target}{rd:batch}
+\topicline{Batch size experiments on the manuscript}{rd:trial}
+\topicline{Batches, masks and indexed shards}{d:feed}
+\topicline{Calibration and checkpoint quality}{rd:quality}
+\topicline{Causal targets and conditional entropy}{first}
+\topicline{Character encodings and inverse maps}{tok:audit}
+\topicline{Checkpoint recovery}{sys:recovery}
+\topicline{Checkpoint replay on a cluster}{eng:restart}
+\topicline{Chinese and Japanese segmentation}{tok:east}
+\topicline{Cluster-optimal MoE sparsity and serving}{moe:serving}
+\topicline{Cluster scaling experiments}{cr:scale}
+\topicline{Companion pretraining guides}{app:guides}
+\topicline{Compute allocation and scaling laws}{scaling}
+\topicline{Conditional memory and lookup sparsity}{moe:choice}
+\topicline{Contamination and duplicate copies}{d:copies}
+\topicline{Context extension and recurrent state}{long}
+\topicline{Continued pretraining and replay}{continue}
+\topicline{Corpus acquisition}{data}
+\topicline{Cost of a pilot experiment}{fc:decision}
+\topicline{Cross-vendor training}{eng:joint}
+\topicline{Data catalogue and links}{d:catalog}
+\topicline{Data mixtures and repetition}{d:mix}
+\topicline{Data preprocessing and formats}{d:prepare}
+\topicline{Decoder dimensions}{block}
+\topicline{Derivatives in a pipeline}{cr:schedule}
+\topicline{Diffusion and retrieval for text}{objectives}
+\topicline{Distributed training}{sys:distribution}
+\topicline{Egyptian signs and layout}{ep:egypt}
+\topicline{Evaluation and uncertainty}{evaluation}
+\topicline{Expert placement}{cr:placement}
+\topicline{Expert routing}{experts}
+\topicline{Failures and useful progress}{cr:failures}
+\topicline{Forecasting downstream accuracy}{fc:task}
+\topicline{Generative image models}{mgen}
+\topicline{Gradient conflict}{vr:interference}
+\topicline{Hangul, kana and speech}{tok:korean}
+\topicline{Image and text alignment}{media}
+\topicline{Image processing inside a decoder}{vr:blocks}
+\topicline{Indic clusters and token budgets}{tok:indic}
+\topicline{Language mixtures and sampling variance}{mr:sampling}
+\topicline{Latent attention}{fr:latent}
+\topicline{Latent experts and shortcut overlap}{moe:granularity}
+\topicline{Looped transformers and recurrent depth}{block:looped}
+\topicline{Low-precision MoE kernels}{sys:moeprec}
+\topicline{Matrix calculus and spectral geometry}{foundations}
+\topicline{Maya graph variants}{ep:maya}
+\topicline{Memory limits of a GPU batch}{eng:memory}
+\topicline{Mixed GPU capacities and costs}{eng:mixed}
+\topicline{MoE activation offloading and paged stashes}{sys:moeoffload}
+\topicline{MoE load balancing and quantile control}{moe:balance}
+\topicline{MoE RL routing replay and GSPO}{post:moerl}
+\topicline{Multilingual vocabulary selection}{tok:adaptive}
+\topicline{Multimodal experiments across sizes}{mscale}
+\topicline{Numerical formats}{sys:precision}
+\topicline{NVIDIA cluster recipe}{eng:nv}
+\topicline{Optimiser state and scheduling}{systems}
+\topicline{Optimiser transfer}{dy:transfer}
+\topicline{Parameter and memory estimates}{sizes}
+\topicline{Post-training, DPO, GRPO and on-policy distillation}{post}
+\topicline{Probability of a spelling}{tok:mass}
+\topicline{Profiling a distributed update}{eng:profile}
+\topicline{PyTorch decoder experiment}{lab}
+\topicline{Repeated evaluation and stopping rules}{rd:looks}
+\topicline{Reverse pass through a decoder}{rd:reverse}
+\topicline{Router scoring and precision}{moe:scoring}
+\topicline{Run design and distillation}{plan}
+\topicline{Sampling and packing}{d:pack}
+\topicline{Script sharing and morphology}{tok:sharing}
+\topicline{Source value and transfer}{mr:value}
+\topicline{Sparse context selection}{fr:index}
+\topicline{Sparse upcycling}{dy:upcycle}
+\topicline{Stability diagnostics}{dy:diagnosis}
+\topicline{Synthetic text experiments}{mr:synthetic}
+\topicline{Throughput}{sys:performance}
+\topicline{Tokenisation}{d:tokens}
+\topicline{Training Compass and ablation economics}{fc:task}
+\topicline{Transfer across model sizes}{mr:transfer}
+\topicline{Transfer between modalities}{vr:controls}
+\topicline{Video timing}{mvideo}
+\topicline{Visual data allocation}{vr:allocation}
+\topicline{Visual prefixes and resolution}{mfusion}

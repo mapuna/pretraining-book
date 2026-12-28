@@ -1,0 +1,149 @@
+\section{Unicode Encodings, Grapheme Boundaries and Tokeniser Invertibility}\label{tok:audit}
+
+You are given a photograph of a page of a Hindi primer. A teacher has drawn a rectangle round the first syllable of \sampleglyph{hi}, the word for \emph{book}. She would like to know whether a reader can still recognise the word when you cover the syllable. Covering the rectangle on the photograph is straightforward; if you want to make the corresponding occlusion in the token sequence supplied to a language model, which token identifiers must you hide?
+
+\subsection{Bytes, Scalar Values and Token Boundaries}
+
+Let us type the word and follow it into the file. We type the consonant \emph{ka} and then the vowel sign for short \emph{i}. The sign appears to the left of the consonant on the printed page. If you tried to recover the order of typing by sorting the printed shapes from left to right, you would reverse their order~\cite{uind}.
+
+Unicode assigns numbers to characters. Such a number is called a \emph{code point}. The usual notation for the consonant is \texttt{U+0915}. The digits are in base sixteen, so the number is $9(16^2)+1(16)+5=2325$. I shall omit the prefix \texttt{U+} in figures. The code point of the vowel sign is \texttt{093F}, where F stands for fifteen. In the file the consonant still precedes the sign.
+
+A byte can hold values only up to 255. How then does the file store 2325? UTF-8 specifies how to encode a Unicode scalar value as a sequence of bytes. A \emph{scalar value} is a code point outside the range \texttt{D800} through \texttt{DFFF} reserved for surrogates. The encoding uses from one to four bytes. In our example the consonant occupies the bytes \texttt{E0 A4 95} and the sign occupies \texttt{E0 A4 BF}, again in base sixteen. You can reproduce the bytes of the consonant with the following Python expression.
+\begin{lstlisting}[language=Python]
+chr(0x0915).encode("utf8").hex(" ")
+\end{lstlisting}
+
+The teacher marked the consonant and the vowel sign together. They also form an \emph{extended grapheme cluster} under the boundary rules in Unicode Annex 29~\cite{useg}. These rules approximate what you would expect to select as a unit in an editor. The printed shapes supplied by the font are called \emph{glyphs}. A font can supply several glyphs for a cluster or combine several characters in a glyph. A rectangle on a photograph describes a region occupied by these shapes.
+
+The rest of the word consists of \texttt{0924}, \texttt{093E} and \texttt{092C}, occupying three UTF-8 bytes apiece. In Figure~\ref{tok:kitab} I have placed the token identifiers returned by a byte-level BPE tokeniser, labelled Q (\texttt{Qwen2.5-0.5B-Instruct}), beneath the corresponding bytes. Although there happen to be five identifiers and five Unicode scalar values, pairing them one to one fails at the first position: identifier 64704 already spans both the consonant and its vowel sign, whereas identifier 42311 terminates two bytes into \texttt{0924}.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.68cm,y=.87cm,font=\small\sffamily]
+\foreach \a/\b/\v in {0/6/64704,6/8/42311,8/9/97,9/14/31411,14/15/105}{
+\draw[fill=teal!10,draw=teal] (\a,.15) rectangle (\b,.86);
+\node[font=\scriptsize\ttfamily] at ({(\a+\b)/2},.5){\v};}
+\foreach \a/\v in {0/0915,3/093F,6/0924,9/093E,12/092C}{
+\draw[draw=ink] (\a,1.1) rectangle +(3,.7);
+\node at (\a+1.5,1.45){\texttt{\v}};}
+\foreach \a/\b in {0/6,6/12,12/15}
+\draw[ochre,very thick] (\a+.08,1.97)--(\a+.08,2.12)--(\b-.08,2.12)--(\b-.08,1.97);
+\foreach \i in {0,...,15}{\draw[ink] (\i,0)--(\i,-.1) node[below,font=\scriptsize]{\i};}
+\foreach \i in {8,14}\draw[dashed,ochre,thick] (\i,0)--(\i,1.79);
+\node[anchor=east] at (-.15,2.1){Clusters};
+\node[anchor=east] at (-.15,1.45){Scalars};
+\node[anchor=east] at (-.15,.5){Q};
+\node[anchor=east] at (-.15,-.28){Bytes};
+\end{tikzpicture}
+\caption{The word \sampleglyph{hi} in logical order. The horizontal scale gives byte offsets. Identifier 31411 contains all of the vowel sign and the first two bytes of the last consonant.}
+\label{tok:kitab}
+\end{figure}
+
+Number the bytes from zero, writing $[0,6)$ for the half-open interval from byte 0 up to byte 6. For the teacher's rectangle over the first syllable, $[0,6)$ aligns cleanly with identifier 64704. When she shifts her rectangle to the second grapheme cluster, $[6,12)$, its final three bytes belong to identifier 31411, which also carries the first two bytes of the third cluster. Hiding every token that intersects $[6,12)$ erases two bytes of the final consonant; hiding only tokens contained inside $[6,12)$ leaves the vowel sign exposed. An exact occlusion test therefore masks or replaces the span in the source string before re-tokenising, and aligns evaluation targets by byte or character span rather than fixed token index.
+
+\subsection{Normalisation Equivalence Classes}
+
+Write $E$ for the encoder and $D$ for the decoder. For archival transcription I require $D(E(x))=x$ byte for byte. An index used for search can instead return a canonical representative $N(x)$. If $E(x)=E(y)$, a deterministic decoder must give the same answer on both. When $x\ne y$, the best exact decoder on a balanced pair succeeds at most half the time. No increase in the decoder's parameter count removes this bound.
+
+The letter \'e gives us an example that you can check even if the spellings look identical in your editor. A writer can type the character with code point \texttt{00E9}. Another can supply \texttt{0065} followed by \texttt{0301}, the combining acute accent. The first spelling occupies the bytes \texttt{C3 A9}. The second occupies \texttt{65 CC 81}. A reader looking up a name in an index is likely to want both spellings to match. A researcher investigating which spelling the publisher used needs the original bytes.
+
+Unicode normalisation~\cite{unorm} defines canonical decomposition (NFD) and canonical decomposition followed by canonical composition (NFC), together with the compatibility forms NFKD and NFKC. On the accented letter above, NFD maps both inputs to \texttt{0065 0301} and NFC maps both to \texttt{00E9}. Fullwidth digit \texttt{U+FF13} and ASCII digit \texttt{U+0033} remain distinct under NFC, whereas NFKC collapses both to \texttt{U+0033}, erasing any layout convention that used width to distinguish catalogue fields. Function \texttt{classify} in \texttt{code/scriptlab.py} grades round-trip fidelity across this hierarchy:
+
+\lstinputlisting[language=Python,firstline=46,lastline=52,caption={Round-Trip Equivalence Classification Under Unicode Normalisation}]{code/scriptlab.py}
+
+Flag \texttt{E} certifies exact byte preservation, \texttt{C} canonical equivalence under NFC when raw bytes differ, \texttt{K} compatibility equivalence under NFKC, and \texttt{X} failure under all three comparisons. Reading-comprehension scoring may accept \texttt{C}, whereas diplomatic edition auditing requires \texttt{E} on held-out strings from the target script.
+
+\subsection{Probe Tokenisers and the GPT-2 Printable Byte Bijection}
+
+Throughout Chapters~\ref{d:tokens} through~\ref{ep:egypt}, empirical probe tables report measurements from three frozen production tokenisers pinned by snapshot hash at the top of \texttt{code/scriptlab.py} (loaded with \texttt{tokenizers} 0.22.2):
+\begin{itemize}
+\item \textbf{Q (\texttt{Qwen/Qwen2.5-0.5B-Instruct}):} a 151,643-entry byte-level BPE vocabulary without Unicode pre-normalisation, representative of modern multilingual causal decoders.
+\item \textbf{B (\texttt{BAAI/bge-m3}):} an XLM-RoBERTa-derived 250,002-entry SentencePiece Unigram vocabulary that applies NFKC-like pre-normalisation and maps uncovered scalars to \texttt{<unk>}.
+\item \textbf{W (\texttt{openai/whisper-large-v3}):} a 51,865-entry multilingual byte-level BPE text vocabulary used by an automatic speech recogniser (evaluated here purely on its text encoder-decoder round trip).
+\end{itemize}
+In each probe table, column $U$ counts input Unicode scalar values, column $G$ counts UAX~29 extended grapheme clusters (\texttt{regex.findall(r"\textbackslash X", s)} under Unicode 16.0), and the integer beside flag \texttt{E}/\texttt{C}/\texttt{K}/\texttt{X} counts emitted token identifiers excluding special BOS/EOS markers.
+
+\lstinputlisting[language=Python,firstline=43,lastline=45,caption={Counting Bytes, Unicode Scalars and Extended Grapheme Clusters}]{code/scriptlab.py}
+\lstinputlisting[language=Python,firstline=54,lastline=75,caption={Inverting GPT-2 Byte Stand-Ins and Locating Mid-Scalar UTF-8 Cuts}]{code/scriptlab.py}
+
+Notice why \texttt{byte\_map()} is needed when inspecting serialised \texttt{tokenizer.json} files for byte-level BPE models such as Q and W. JSON stores token strings as valid UTF-8 text, yet raw byte values $0\ldots 32$, $127\ldots 160$ and $173$ are ASCII/Latin-1 control characters or invisible spaces. Following GPT-2~\cite{gpttwo}, byte-level BPE bijectively maps the 188 printable single-byte values directly to \texttt{chr(b)} and shifts the remaining 68 control/whitespace bytes to printable Latin-Extended code points \texttt{chr(256 + i)} (\texttt{U+0100} through \texttt{U+0143}). Inverting that table in \texttt{byte\_map()} recovers the exact byte slice of each token piece, verifies that their concatenation equals \texttt{restored.encode("utf8")}, and checks whether the byte immediately following an internal token boundary carries binary prefix \texttt{10xxxxxx} (\texttt{byte \& 0xC0 == 0x80}), the signature of a UTF-8 continuation byte. Column \texttt{Cuts} counts how many internal token boundaries in Q split a single Unicode scalar across two tokens.
+
+Whenever pre-normalisation alters byte length, byte offsets in the decoded string can fall outside the input range. Maintain explicit interval correspondences between source spans and normalised spans, taking interval unions whenever composition or BPE merges fuse adjacent units.
+
+\subsection{Information Cost of Non-Invertible Normalisation}
+
+Let $X$ be a random original spelling and $Z=E(X)$. The entropy chain rule applied to the same pair in the two possible orders gives
+\[
+ H(X,Z)=H(X)+H(Z\mid X)=H(Z)+H(X\mid Z).
+\]
+To see where the identity comes from, take the negative logarithm of $p(x,z)=p(x)p(z\mid x)$ on every pair of positive probability and average over the pairs. The first term depends only on $x$. Summing the weights $p(x,z)$ over $z$ gives $p(x)$, so this term averages to $H(X)$. The remaining term averages to $H(Z\mid X)$. Starting from $p(z)p(x\mid z)$ gives the other expression for the same average.
+
+The encoder is deterministic, so $H(Z\mid X)=0$. Even with an ideal code for $Z$ the original costs another $H(X\mid Z)$ bits on average, with logarithms to base two. Suppose a family of records uses two spellings in proportions $3/4$ and $1/4$, and all other fields are uninformative. Merging the two saves at most
+$-(3/4)\log_2(3/4)-(1/4)\log_2(1/4)=0.8113$ bits per occurrence in an ideal code. This is exactly what an ideal side record costs to undo the merger. In a real corpus the publisher might predict the spelling almost perfectly. Condition both codes on the publisher before doing the subtraction.
+
+\section{Marginal Spelling Probability and Canonical Decoding}\label{tok:mass}
+
+Suppose the vocabulary contains \texttt{a}, \texttt{b} and \texttt{ab}. The encoder chooses \texttt{ab} whenever it can, yet an unconstrained causal decoder trained on its output still assigns positive probability to generating \texttt{a} followed by \texttt{b}. Both token histories decode to the same string; which probability should you report when scoring \texttt{ab}?
+
+\subsection{Summing Over Complete Token Histories}
+
+Let a token sequence $z$ end with a distinguished stop symbol. Write $p(z)$ for the product of the successive conditional probabilities, including the stop. Assume ordinary tokens have nonempty byte strings and the stop is removed in decoding. For a finite byte string $x$ the set $\mathcal S(x)$ of complete sequences decoding to $x$ is then finite. If the encoder is reversible and $c(x)$ denotes its choice followed by the stop,
+\[
+ P(x)=\sum_{z\in\mathcal S(x)}p(z)
+     =p(c(x))+\sum_{z\ne c(x),\,z\in\mathcal S(x)}p(z).
+\]
+The events are disjoint since a complete generation has just one token history. For example, suppose the model begins with \texttt{ab} with probability $.3$ and stops after it with probability $.8$. The other history begins with \texttt{a} with probability $.4$, continues with \texttt{b} with probability $.5$, then stops with probability $.6$. These histories contribute $.24$ and $.12$. The excess cost of specifying the canonical history is $\log_2(.36/.24)=.585$ bits. Omitting both stops would compute a different quantity.
+
+The recursion for $Z$ in Chapter~\ref{d:tokens} combined two histories ending at the same byte offset. Here their next-token distributions can differ. At offset two in the example even the probabilities of stopping differ. A recursion that retains only the offset has forgotten which conditional probability to use. For a model of order $k$ in the tokens you could retain the last $k$ identifiers as well. A transformer attending to the entire prefix can distinguish all the histories.
+
+\subsection{Variance-Reduced Importance Sampling for Non-Canonical Paths}
+
+Enumerating the two ways of writing \texttt{ab} is trivial, whereas on a string of 30 repeated letters over $\{\texttt{a},\texttt{aa}\}$ the count of valid segmentations obeys the Fibonacci recurrence $n_j=n_{j-1}+n_{j-2}$ with $n_0=n_1=1$, reaching $n_{30}=1{,}346{,}269$ distinct transformer evaluations.
+
+One term in the sum is especially convenient. We can evaluate the history $c(x)$ chosen by the encoder just as we evaluated an entry in the booking log. Let us calculate it once and estimate the sum of the remaining terms by sampling.
+
+Suppose there are two alternatives to the canonical history. Their model probabilities, including the stop, are $0.06$ and $0.02$. Our sampling program chooses the first with probability $1/4$ and the second with probability $3/4$. The ordinary average of the probabilities we observe will tend to $(0.06+3(0.02))/4=0.03$. We wanted their sum, $0.08$. Each time we see the first alternative, give it a contribution of $0.06/(1/4)$. For the second use $0.02/(3/4)$. The mean contribution is now
+\[
+ \tfrac14\frac{0.06}{1/4}+\tfrac34\frac{0.02}{3/4}=0.08 .
+\]
+The probability of drawing a history cancels the divisor we introduced. This procedure is called \emph{importance sampling}.
+
+Denote the sampling distribution, often called the \emph{proposal}, by $q$. It must give positive probability to every alternative of positive model probability. Otherwise no number of draws can recover the omitted contribution. For $m$ independent histories $z_i$ drawn from this distribution, form
+\[
+ \widehat P(x)=p(c(x))+\frac1m\sum_{i=1}^m\frac{p(z_i)}{q(z_i)}.
+\]
+Here $q$ is normalised on the alternatives alone. The same cancellation gives
+\[
+ \mathbb E_q\left[\frac{p(Z)}{q(Z)}\right]
+ =\sum_{z:q(z)>0}q(z)\frac{p(z)}{q(z)}
+ =P(x)-p(c(x)).
+\] If there are no alternatives, return the first term. For a proposal that includes the canonical history you must either subtract its contribution from the sampled terms or omit the separate first term.
+
+A convenient proposal uses positive unigram weights and the segmentation table. Sample backwards. If you reject the canonical history, divide the original probability of every retained history by $1-q_{\rm old}(c(x))$. For a canonical probability close to one this can be expensive. You can instead draw from the full proposal and give a canonical draw weight zero in the estimate of the remainder.
+
+\begin{lstlisting}[caption={Guarded Importance-Sampling Estimator for Marginal String Log-Probability}]
+C = log_probability(canonical + [stop])
+finite_weights = []
+for i in 1,...,m:
+    z, log_q = draw_segmentation(bytes, table)
+    if z != canonical:
+        finite_weights.append(log_probability(z + [stop]) - log_q)
+if finite_weights is empty:
+    return C
+return logaddexp(C, logsumexp(finite_weights) - log(m))
+\end{lstlisting}
+
+Notice the explicit empty-list guard before \texttt{logsumexp}: when $q(c(x))$ is close to $1$ (the exact high-confidence regime that motivates drawing from the unrestricted lattice), all $m$ draws frequently hit \texttt{canonical}; passing an array of $-\infty$ entries into a standard \texttt{max + log(sum(exp(w - max)))} implementation evaluates $-\infty - (-\infty) = \mathrm{NaN}$ (verified in \texttt{code/frontier\_checks.py}).
+
+Suppose we change the probability of drawing the first alternative in our numerical example to $0.001$. On most draws we shall record approximately $0.02$. On the rare occasion when we see the first alternative, its contribution will be $0.06/0.001=60$. A contribution in this average can exceed one even though the quantity we are estimating is a probability. The chance of missing that alternative in 1000 independent draws is $(1-0.001)^{1000}$, about $0.37$. This is why a plausible looking average after a long run can give you little assurance about its accuracy. Inspect the largest weights and repeat the calculation with independent samples. On short strings enumerate the alternatives and compare against the exact sum. Unbiasedness applies to $\widehat P$. Concavity of the logarithm gives $\mathbb E\log\widehat P\leq\log P$. Report how the log estimate changes with the sample count.
+
+Chirkova et al.~\cite{marg} found a log likelihood gap of at most half a percent in most of their comparisons, with larger discrepancies on long, complex words. I would stratify a replication by the number of possible segmentations and by the occurrence of mixed scripts. A corpus mean puts little weight on a rare word even if that word is the answer in every example of a specialist test.
+
+\subsection{Restricting Generation to Canonical Encodings}
+
+Vieira et al.~\cite{can} study restricting generation to canonical encodings, both at inference and by construction during training. Let $A$ denote the event that a complete history is canonical. Conditioning on $A$ gives, for a prefix $h$ of positive conditional probability,
+\[
+ p(v\mid h,A)=p(v\mid h)\frac{P(A\mid hv)}{P(A\mid h)}.
+\]
+This follows by expanding the joint probability of $v$ and $A$ given $h$ in two orders. A mask can eliminate continuations for which the numerator vanishes; renormalising the surviving logits alone recovers the exact conditional distribution only when all surviving extensions share the same probability of a canonical completion. If two equally probable extensions have canonical completion chances $0.9$ and $0.1$, a boolean mask gives each $0.5$ whereas exact conditioning weights them $0.9$ to $0.1$.
+
+Finally, suppose a benchmark supplies a prompt ending in \texttt{a} and scores continuation \texttt{b}. Tokenising the concatenation $a\Vert b$ can merge across the prompt-answer boundary and alter the final prompt token (\emph{token healing}). Decide upfront whether the evaluation conditions on a frozen token history or on a byte prefix; under byte-prefix conditioning, include every boundary-straddling token in the conditional probability ratio whenever you grade short answers attached to long prompts.

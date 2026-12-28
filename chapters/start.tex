@@ -1,0 +1,769 @@
+\chapter{Learning to Predict the Next Word}\label{first}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\sffamily]
+\node[anchor=east,ink] at (-1.45,.55) {Row A};
+\foreach \x/\c in {-.65/white,.65/ink!18}{
+ \draw[rounded corners=3pt,thick,draw=ink,fill=\c] (\x-.48,.05) rectangle (\x+.48,1.10);
+ \draw[draw=ink,line width=1.8pt,rounded corners=2pt] (\x-.53,.63) -- (\x-.53,-.04) -- (\x+.53,-.04) -- (\x+.53,.63);}
+\draw[ink,line width=1.4pt] (.37,.30) -- (.93,.86) (.93,.30) -- (.37,.86);
+\node at (0,-.6) {The \underline{\hspace{1.25cm}} seat is free.};
+
+\end{tikzpicture}
+\caption{The booking page shows a cross on a seat somebody has already taken. Read left and right as you see them on the page.}\label{seat:plan}
+\end{figure}
+
+Before you pay for your ticket, you have to choose a seat. In Figure~\ref{seat:plan} there is only one choice. Complete the sentence below the drawing. Now cover the drawing and show the rest of the page to a friend. What reason would she have for writing \emph{left}?
+
+Suppose the left seat is by the window. If she knows that most passengers prefer a window seat, she might guess that somebody has already taken it. Her guess would be wrong on this page. Over a large number of bookings she might score well. She might also know that the booking page shows the seats on the other side of the aisle for row B, with the window on the right. In that case, the letter printed beside the drawing would help her.
+
+How well could she do without the drawing? To answer that question for a booking service, I would need its records. I shall make up a set of bookings for which we can calculate the answer. Let us first see how the sentence below the drawing gives us examples on which we can train a model.
+
+\section{A Training Example from a Sentence}
+The complete entry reads \emph{The left seat is free.} Start at the beginning and stop after \emph{The}. If I ask you to predict what comes next, there are many possible answers. The person who wrote this particular entry has supplied one of them. After you have made your prediction I can uncover \emph{left} and ask you to continue from \emph{The left}.
+
+\begin{center}
+\begin{tabular}{ll}\toprule
+Text available for the prediction & Word or symbol to predict\\\midrule
+The & left\\
+The left & seat\\
+The left seat & is\\
+The left seat is & free\\
+The left seat is free & .\\\bottomrule
+\end{tabular}
+\end{center}
+
+The available initial segment is a \emph{prefix}. The observed continuation in the right column is the \emph{target}. I have treated each word and the full stop as separate units. A unit of the sequence supplied to a language model is called a \emph{token}. The set of tokens the model can use is its \emph{vocabulary}. A token can also be part of a word. We shall have a reason to split a word when we have to deal with words that did not occur in the material from which we constructed the vocabulary.
+
+What should the model return after \emph{The}? If it returns only its preferred word, I cannot distinguish a model that found \emph{left} almost as plausible as \emph{right} from one that ruled out \emph{left} altogether. I shall ask for a probability for each token in the vocabulary. These probabilities are non-negative and add up to one. A \emph{language model} of the kind we are going to train computes this distribution for each prefix.
+
+The model uses a collection of adjustable numbers, its \emph{parameters}, to do the computation. Denote the collection by $\theta$. If the model assigns probability $0.3$ to \emph{left} after \emph{The}, I write
+\[
+ q_\theta(\text{left}\mid\text{The})=0.3.
+\]
+Read the vertical bar as \emph{given}. The subscript reminds us that a change in the parameters can change the probability. Training consists of using observed continuations to choose the parameters. We shall need a rule for deciding whether a change is an improvement. I give that rule below and work out an update in Chapter~\ref{head}.
+
+We can obtain targets in this manner from a book whose author had no intention of supplying examples to a machine learning program. This is an instance of \emph{self-supervised learning}. When we do this on a collection of documents with the intention of using the resulting model for subsequent tasks, we call this stage \emph{pretraining}. The booking log supplies evidence about which words occur together and, if we keep the drawings, about the relation between a word and a drawing. Later we may want the model to answer a question such as \emph{Which seat can I book?} We shall have to test separately whether what the model learnt from the log helps it answer that question.
+
+\section{The Evidence Available to the Model}
+For each booking I toss a fair coin to decide which seat is free. I toss it again, independently, to decide whether to show row A or row B. Independence here means that even after I tell you the result of the first toss, the chances of A and B are still equal. In this collection knowing the row tells you nothing about which seat is free.
+
+In one copy of the booking log I write the side of the free seat in the margin beside the row label. A booking service might supply this information as a text description of the picture. A reader can then copy the word into the sentence. I shall call the word in the margin the \emph{cue} and the word in the sentence the \emph{answer}.
+
+\begin{center}\small
+\begin{tabular}{llll}\toprule
+Copy & Margin & Drawing & Entry to complete\\\midrule
+Text & left & absent & A\quad The \underline{\hspace{.75cm}} seat is free.\\
+Image & blank & left seat free & A\quad The \underline{\hspace{.75cm}} seat is free.\\
+Blind & blank & absent & A\quad The \underline{\hspace{.75cm}} seat is free.\\\bottomrule
+\end{tabular}
+\end{center}
+
+Each line shows what happens to the \emph{same} entry. In each copy I retain the answer as a target. The blind copy is a control. It tells us how well a reader can do with the heading alone. The text copy tells us whether a reader can use a cue elsewhere in the text. The comparison between the image and blind copies will be especially useful since the text presented before the answer is identical.
+
+The words \emph{The}, \emph{seat}, \emph{is} and \emph{free} occur in the same places in every entry. I shall omit them from the program. This shortens the sequence and changes the denominator of any average taken over its positions. It leaves the evidence for the answer unchanged. The abbreviated entry has a start marker, a space for the cue, the row label, the answer and an end marker. I use the start marker again to indicate a blank margin.
+
+\begin{center}
+\begin{tabular}{rcccccc}\toprule
+Token & marker & left & right & A & B & end\\
+Identifier & 0 & 1 & 2 & 3 & 4 & 5\\\bottomrule
+\end{tabular}
+\end{center}
+
+The identifiers let the program look up the tokens. The difference between 4 and 3 tells you nothing about the relation between B and A. I represent the drawing by a pair $u$. The first value is 1 if the left seat is free and 0 if it is taken. The second does the same for the right seat. I can use $(0,0)$ to mean that the drawing is missing because I have stipulated that exactly one seat is free. If I included fully booked rows, how would you distinguish a missing drawing from a drawing of two occupied seats? I would need to record separately whether I had supplied the drawing.
+
+\begin{center}
+\begin{tabular}{lccccc@{\quad}c}\toprule
+Copy & Start & Cue & Label & Answer & End & $u$\\\midrule
+Text & 0&1&3&1&5&$(0,0)$\\
+Image & 0&0&3&1&5&$(1,0)$\\
+Blind & 0&0&3&1&5&$(0,0)$\\\bottomrule
+\end{tabular}
+\end{center}
+
+To obtain the other entries, change A to B, or move the cross to the left seat and change the answer and any cue to \emph{right}, or make both changes. Each combination has probability $1/4$. We can therefore compute an average over the whole population by giving equal weight to each combination. With a collection of published guides you seldom know how often a particular type of page will occur in the next guide you receive.
+
+\section{The Input and Its Target}
+Let us take the text entry $(0,1,3,1,5)$. We want the first marker to serve as the prefix for predicting the cue. We would also like the model to learn when the entry ends. The final prediction is therefore the end marker given $(0,1,3,1)$. Write the input above its targets, aligning a target with the last token its predictor is allowed to read.
+\[
+\begin{array}{l|rrrr}
+ \text{Position }t &0&1&2&3\\\hline
+ \text{Input }x_t &0&1&3&1\\
+ \text{Target }x_{t+1} &1&3&1&5
+\end{array}
+\]
+The answer occurs in the bottom row at position 2 and in the top row at position 3. There is a reason for each occurrence. At position 2 we use the answer to judge the prediction. At position 3 the answer has become part of the prefix from which we predict the end.
+
+We have the entire entry on disk. During training we can supply the prefix as the writer wrote it, even when the model made an error at an earlier position. This convention is called \emph{teacher forcing}. At generation time, if the model chose B in place of A, the next prefix would contain B. Training and generation can therefore present different prefixes to the same model.
+
+The program will evaluate the predictions together. For this to give the same result as uncovering the entry a token at a time, it has to restrict which input positions can affect each prediction. Figure~\ref{shift} shows the restriction, called a \emph{causal mask}.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=1.18cm,y=.76cm,font=\small\sffamily,>=Stealth]
+\foreach \i/\x/\y/\what in {0/0/1/Cue,1/1/3/Label,2/3/1/Answer,3/1/5/End}{
+\node[draw=ink,rounded corners,minimum width=.94cm] at (\i,0) {\x};
+\node[fill=ochre!13,minimum width=.94cm] at (\i,1.46) {\y};
+\draw[->,ink] (\i,.35)--(\i,1.08);
+\node[left] at (-.57,-\i-1.2) {\what};
+\foreach \j in {0,...,3} {\fill[ink!7] (\j-.4,-\i-1.55) rectangle ++(.8,.7);}
+\foreach \j in {0,...,\i} {\fill[teal!82] (\j-.4,-\i-1.55) rectangle ++(.8,.7);}}
+\draw[very thick,ochre] (-.47,-3.65) rectangle (2.47,-2.75);
+\node[left] at (-.57,1.46){Target};
+\node[left] at (-.57,0){Input};
+\node[right,align=left] at (4.07,-3.2){The answer is here.\\This row cannot read it.};
+\draw[->,ochre] (4.06,-3.2)--(3.15,-3.2);
+\end{tikzpicture}
+\caption{Read across the row labelled Answer. The permitted columns, shown in green, supply the prefix $(0,1,3)$. The pale cell under the last input excludes the answer from its own prediction.}\label{shift}
+\end{figure}
+
+Here is a test I would make before trusting a training program. Change only the answer in the file, leaving the heading, cue and drawing alone. The probability distribution computed at position 2 must remain unchanged. The probability assigned to the recorded answer may change because we are now looking up a different entry in that distribution. At position 3 even the distribution may change. Chapter~\ref{head} gives the test in Python.
+
+\section{The Probability of an Entry}
+Use $p$ for the distribution that produced the entries and $q_\theta$ for the model's estimate. In the text copy, how likely is an entry with cue \emph{left} and label A? Half the entries have cue \emph{left}. Of those, half have label A. The fraction with both properties is therefore $\tfrac12\cdot\tfrac12$.
+
+This multiplication also works when the label depends on the side, provided you use the fraction with label A \emph{among entries with the specified side}. In symbols the conditional probability of an event $F$ given an event $E$ with $p(E)>0$ is $p(F\mid E)=p(E\cap F)/p(E)$. Multiply by $p(E)$ to obtain the joint probability. We can use the same argument again, treating the joint event already obtained as the condition for the next token.
+
+For the text entry, with the absent picture understood, this gives
+\begin{align*}
+ p(1,3,1,5\mid 0)
+ &=p(1\mid 0)\,p(3\mid 0,1)\\
+ &\quad{}\cdot p(1\mid 0,1,3)\,p(5\mid 0,1,3,1)\\
+ &=\tfrac12\cdot\tfrac12\cdot 1\cdot 1=\tfrac14.
+\end{align*}
+The second occurrence of 1 has conditional probability one because we copied the cue. Multiplying another factor of $1/2$ for that occurrence would describe a log in which somebody tossed a fresh coin to write the answer.
+
+Write $x_{0:t}$ for the tokens from $x_0$ through $x_t$, including both ends. For a sequence with $T$ targets the same argument gives the chain rule
+\[
+ p(x_1,\ldots,x_T\mid x_0,u)
+ =\prod_{t=0}^{T-1}p(x_{t+1}\mid x_{0:t},u).
+\]
+The product sign asks you to multiply the factors as $t$ runs from 0 to $T-1$. We shall use this expression with $q_\theta$ in place of $p$ to compute the probability the model assigns to an observed sequence. A model that builds up the sequence by predicting each token from the preceding ones is called an \emph{autoregressive model}.
+
+Take care with the condition $u$. Among entries that show the left seat free, the abbreviated image entry $(0,0,3,1,5)$ has probability $1/2$. Only the label is uncertain. To obtain the probability of that entry \emph{and} the left drawing, multiply by the probability $1/2$ of the drawing. A model supplied with the drawing has been excused the work of predicting it.
+
+\section{A Loss for the Prediction}
+Suppose you change a parameter so that the probability assigned to the observed word goes from 0.2 to 0.4. On another example the probability of the observed word falls from 0.8 to 0.6. The arithmetic mean is unchanged. Yet the probability assigned to observing both words in independent examples has risen from $0.2\cdot0.8=0.16$ to $0.4\cdot0.6=0.24$.
+
+If we want to maximise the probability of the observed data, we can compare these products. Their logarithms have the same ordering, since the logarithm is increasing. Taking logarithms gives us an additional convenience. Each prediction now contributes a term to a sum. We can inspect that term even when the product for a whole book would be too small to represent on the machine.
+
+I would like a smaller value of the quantity we report to indicate a better prediction. I therefore change the sign of the logarithm. For a word to which the model assigned probability $q$, the resulting cost, called the \emph{loss}, is $-\log q$. A prediction with $q=1$ costs zero. As $q$ approaches zero, the cost increases without bound. Applying the logarithm to the chain rule and dividing by the number of predictions gives the mean loss for an entry,
+\[
+ \ell(\theta)=-\frac1T\sum_{t=0}^{T-1}
+          \log q_\theta(x_{t+1}\mid x_{0:t},u).
+\]
+I use the natural logarithm in the program and report its loss in \emph{nats}. If you use logarithms to base 2 the unit is the \emph{bit}. Since $\log_2 q=\log q/\log 2$, a prediction of probability $1/2$ costs $\log 2$ nats, or one bit.
+
+\subsection{The Best Prediction of the Row Label}
+We know in advance that the row label will be A or B with equal probability, whatever the cue. Suppose you assign probability $a$ to A and $1-a$ to B. On a long succession of such predictions the mean cost will approach
+\[
+ -\tfrac12\log a-\tfrac12\log(1-a)
+ =-\tfrac12\log\bigl(a(1-a)\bigr).
+\]
+To make this as small as possible we have to make the product as large as possible. Completing the square gives $a(1-a)=1/4-(a-1/2)^2$. Thus the best choice is $a=1/2$ and the minimum expected cost is $\log 2$. Allowing the model to put probability on \emph{left} at this position cannot help. Moving any of that probability to A would reduce the loss whenever A occurred and leave the loss on B alone.
+
+There is a distinction here between accuracy and the probability assigned to an observation. A reader who always chooses A gets half the labels right. So does one who tosses an independent fair coin. If the first reader assigns B probability zero, the first B gives her infinite logarithmic loss.
+
+\subsection{Cross Entropy and Excess Loss}
+At a fixed prefix, let $p_i$ be the probability that token $i$ occurs and $q_i$ the probability assigned to it by the model. The expected cost is the sum of the costs weighted by their probabilities of occurrence, $\sum_{i:p_i>0}p_i(-\log q_i)$. This is the \emph{cross entropy} of $p$ and $q$. The calculation for the row label suggests a way to separate the cost we incur through uncertainty in the data from the additional cost of an inaccurate model.
+
+\begin{proposition}\label{kl}
+For every distribution $p$ on a finite vocabulary and every distribution $q$ with $q_i>0$ whenever $p_i>0$,
+\[
+ -\sum_{i:p_i>0}p_i\log q_i
+ \ \ge\ H(p),\qquad H(p)=-\sum_{i:p_i>0}p_i\log p_i.
+\]
+Equality holds precisely when $q=p$.
+\end{proposition}
+\begin{proof}
+Let $S=\{i:p_i>0\}$. Subtracting the right side from the left gives
+\[
+ D(p\Vert q)=\sum_{i\in S}p_i\log(p_i/q_i).
+\]
+An individual term can be negative. To bound the sum, consider $f(z)=z-1-\log z$ for $z>0$. Its derivative $1-1/z$ is negative below 1 and positive above 1. Thus $f$ has its unique minimum at 1, where $f(1)=0$. Consequently $-\log z\ge 1-z$. Put $z=q_i/p_i$ to obtain
+\[
+ p_i\log(p_i/q_i)\ge p_i(1-q_i/p_i)=p_i-q_i.
+\]
+Summing over $S$ gives $D(p\Vert q)\ge 1-\sum_{i\in S}q_i\ge0$. Equality requires $q_i/p_i=1$ for every $i$ in $S$. Those probabilities already sum to one, so $q$ vanishes outside $S$. Conversely, taking $q=p$ gives equality.
+\end{proof}
+
+The minimum $H(p)$ is the \emph{entropy} of $p$. The excess $D(p\Vert q)$ is the \emph{Kullback-Leibler divergence}. In this calculation the distribution that supplies the examples occupies the first argument. Interchanging the arguments would change the weights in our average. A model that gives zero probability to a possible target has infinite expected loss, which explains the positivity assumption.
+
+\section{The Best Attainable Loss in the Booking Log}
+Return to the blind copy. At the answer position, a reader given the prefix $(0,0,3)$ has to consider both $(0,0,3,1,5)$ and $(0,0,3,2,5)$. Each occurs equally often in the population. The calculation for the label therefore applies again. The answer costs a bit. In the image copy the token prefix is identical, but the picture $(1,0)$ rules out the second entry. The answer now costs zero bits.
+
+For the text copy, the reader can look back at the cue to predict the answer. When the reader had to predict the cue itself, however, all she had seen was the start marker. The uncertainty about the side entered the calculation earlier.
+
+\begin{center}
+\begin{tabular}{lrrrrr}\toprule
+&\multicolumn{4}{c}{Minimum expected loss in bits}&Mean in nats\\
+Copy & Cue & Label & Answer & End & per target\\\midrule
+Text&1&1&0&0&0.34657\\
+Image&0&1&0&0&0.17329\\
+Blind&0&1&1&0&0.34657\\\bottomrule
+\end{tabular}
+\end{center}
+For example, the text entry costs two bits in total. Its mean loss in nats is $2\log(2)/4$. The blind entry has exactly the same mean. If I sent you only the last column you could not tell which of these readers knew the answer. For the guides I would ask you to keep the loss on the bus number separate from the loss on the rest of the page.
+
+You can check the calculation with Python and NumPy. From the directory containing \texttt{book.tex}, run
+\begin{lstlisting}
+python3 code/prediction.py
+\end{lstlisting}
+Read the lines labelled \texttt{bits by position} first. Here is the calculation in that program.
+\lstinputlisting[language=Python,firstline=8,lastline=17,caption={The Cost of Predicting a Token from the Available Evidence}]{code/prediction.py}
+
+The argument \texttt{position} gives the location of the target in the complete entry. For the answer it is 3. The slice \texttt{row[:position]} ends just before the target. The program groups entries whose visible information is the same, then records the frequency of each possible continuation within a group. For the blind prefix ending in A, the group has size two and each answer occurs once. Each contributes $-\log_2(1/2)=1$ to the sum. The group ending in B contributes just as much. Division by the number of entries gives one bit. The division works because every entry in our population has the same probability.
+
+If you apply this procedure to a sample of ordinary books, you will encounter prefixes that occur only once. Their observed continuations cost zero under the frequency estimate fitted to that same sample. You have learnt nothing about how well the estimate predicts the next occurrence of such a prefix. We shall need examples that played no part in fitting the model.
+
+\section{The Information Supplied by the Drawing}
+Let $Y$ denote the answer, $C$ the text available before the answer and $U$ the picture. Fix $C=c$ and compute the entropy of the conditional distribution $p(Y\mid C=c)$. The average of these entropies, weighted by the probabilities of the prefixes, is the \emph{conditional entropy}
+\[
+ H(Y\mid C)=\sum_{c:p(c)>0}p(c)H\bigl(p(Y\mid C=c)\bigr)
+           =\mathbb E[-\log p(Y\mid C)].
+\]
+The symbol $\mathbb E$ denotes the probability-weighted average over the entries. We can also group them by both prefix and drawing. Subtracting the latter cost from the former and combining the logarithms gives
+\[
+ H(Y\mid C)-H(Y\mid C,U)
+ =\mathbb E\log\frac{p(Y\mid C,U)}{p(Y\mid C)}
+ =I(Y;U\mid C).
+\]
+This saving is called the \emph{conditional mutual information}. For the blind and image copies we have just calculated it. The drawing saves one bit at the answer. If we supply the written cue as well, the saving from the drawing falls to zero. The reader already knows the side.
+
+Suppose you train a text predictor on the blind copy and a second predictor on the image copy. Let $D_b$ and $D_i$ denote their excess losses at the answer, averaged over the respective inputs. By Proposition~\ref{kl} the difference between their expected losses is
+\[
+ \bigl[H(Y\mid C)+D_b\bigr]-\bigl[H(Y\mid C,U)+D_i\bigr]
+ = I(Y;U\mid C)+D_b-D_i .
+\]
+A model that fails to use the image can give a saving close to zero even when the drawing determines the answer. A poorly trained blind model can make the saving appear larger than one bit. We know how to diagnose either error here because we know the distribution that produced the log.
+
+You might instead keep the trained model fixed and move the cross from the right seat to the left, retaining the old answer. The model may now assign the old answer probability 0.001, at a cost of $-\log(0.001)=6.91$ nats. You have given it an entry that my procedure could never have produced. The exchange tests whether the model follows the drawing even when it contradicts the recorded answer. To estimate the benefit of supplying an accurate drawing, use the comparison with the blind copy.
+
+\chapter{Learning to Use the Context}\label{head}
+
+The answer in the text copy of the log is a word that occurred earlier in the entry. You could write a program that returns the word in the margin. You would have to tell the programmer which field to copy, and to change the program when the publisher moved that field. I would like to find out whether we can get the model to use an earlier word by showing it the entries and charging it for its prediction errors.
+
+Let us begin with a simpler question. Suppose I have already told you where the evidence is. How do you use an error to change the probability the model will assign to the answer the next time it sees that evidence?
+
+\section{A Parameter Update by Hand}
+In the image copy put $x=1$ if the left seat is free and $x=-1$ if the right seat is free. Restrict the prediction to the answer position and allow only \emph{left} and \emph{right}. I shall give \emph{left} a score $sx$ and \emph{right} a score zero. The real number $s$ is the parameter we shall train.
+
+A score can be negative. To obtain probabilities I exponentiate the scores and divide each exponential by their sum. This operation is called \emph{softmax}. Here it gives
+\[
+ q_s(\text{left}\mid x)=\frac{e^{sx}}{e^{sx}+1},
+ \qquad q_s(\text{right}\mid x)=\frac{1}{e^{sx}+1}.
+\]
+If $s$ is positive, the model favours the side shown in the picture. If $s$ is negative, it favours the other side. I shall start with $s=0$, which gives both words the same probability.
+
+For a left drawing the probability of the correct answer is $e^s/(e^s+1)$. For a right drawing it is $1/(e^{-s}+1)$. Multiply the numerator and denominator of the latter by $e^s$. The two probabilities are equal. Denote their common value by $p_s$. Every entry therefore has the same answer loss
+\[
+ \ell(s)=-\log p_s=\log(1+e^{-s}).
+\]
+To decide in which direction to change $s$, differentiate this expression. The derivative of the logarithm supplies the denominator and that of $e^{-s}$ supplies the numerator,
+\[
+ \ell'(s)=\frac{-e^{-s}}{1+e^{-s}}
+         =\frac{1}{1+e^{-s}}-1=p_s-1.
+\]
+At the initial value the derivative is $-1/2$. A small positive change in $s$ should therefore reduce the loss. To see where the usual update rule comes from, write the first-order approximation
+\[
+ \ell(s+\delta)\simeq \ell(s)+\ell'(s)\delta .
+\]
+Choose $\delta=-\eta\ell'(s)$ for some $\eta>0$. The predicted change in loss is $-\eta[\ell'(s)]^2$. This method is called \emph{gradient descent} and $\eta$ is the \emph{learning rate}. In a general model the neglected terms can dominate if the step is too large.
+
+Take $\eta=1$ for this example. The new value of $s$ is $0-1(-1/2)=0.5$. With this value the probability of the correct word is $1/(1+e^{-0.5})=0.622459$. Its loss has fallen from $0.693147$ to $0.474077$ nats. You can now work out the next value of $s$ without differentiating again. Subtract $0.622459-1$ from $0.5$.
+\lstinputlisting[language=Python,firstline=20,lastline=24,caption={A Parameter Update for the Seating Plan}]{code/prediction.py}
+
+Notice what I supplied in the definition of $x$. I had already arranged for the sign of the score to change when the free seat changed sides. This made it possible to learn the correct orientation from either kind of drawing. If I had used the same $x=1$ for both drawings, the probabilities of \emph{left} would have been identical on the two. At initialisation, a left answer would contribute $-1/2$ to the derivative and a right answer would contribute $+1/2$. They would cancel in the average. Increasing the learning rate would have had no effect.
+
+The first model has a different peculiarity. Its derivative is strictly negative at every finite $s$. The loss approaches zero as $s$ increases, but no finite value attains zero. When you compare the program with the optimum in Chapter~\ref{first}, allow for the distinction between a distribution that assigns probability one to a word and a finite softmax score.
+
+\section{A Representation for Each Position}
+Let us give the model the complete entry again. It must predict at every position, and every token in the vocabulary is a candidate. We should specify where the program keeps its parameters and how the result of one computation becomes the input to the next.
+
+Write a list of $d$ real numbers alongside each token in the vocabulary. This list is a vector, called the \emph{embedding} of the token. Stacking the lists gives a matrix $E$ with a row for each identifier and $d$ columns. For the text entry the input identifiers are $(0,1,3,1)$. The program retrieves
+\[
+ E[0],\quad E[1],\quad E[3],\quad E[1].
+\]
+The two occurrences of \emph{left} share a row of $E$. They have different uses. One serves as a cue and the other precedes the end of the entry. Give position $t$ its own vector $P_t$ and add it to the retrieved row. This lets the model distinguish the occurrences while learning something common to both.
+
+I want the picture to be available from the beginning. I add its contribution to the initial marker. For the pair of pixel values $u=(u_1,u_2)$, let $U$ have rows $U_1$ and $U_2$, each of length $d$. Then $uU=u_1U_1+u_2U_2$. A free seat on the left selects $U_1$, a free seat on the right selects $U_2$, and an absent picture contributes zero. Putting these choices together gives the representation
+\[
+ h_t=E[x_t]+P_t+\mathbf1_{\{t=0\}}uU .
+\]
+The indicator $\mathbf1_{\{t=0\}}$ equals one at the initial marker and zero elsewhere. $E$, $P$ and $U$ will all change during training.
+
+Stack the rows $h_t$ to form $H$. A prediction made from $h_2$ alone has a problem. In the image copy every entry with label A has the same $h_2=E[3]+P_2$, whichever seat is free. Even a complicated function of this row must return the same output for both answers. The distinction we need is in $h_0$. In the text copy it is in $h_1$. We need a computation that permits the vector at the booking label to use the other rows of $H$.
+
+\section{Attention as a Weighted Average}
+Suppose we form a weighted average of the permitted rows at each position. At position 2, giving the entire weight to row 1 would make the cue available. To allow the weights to depend on the entry, we compute them anew from $H$ each time. This is the operation of an \emph{attention head}~\cite{att}.
+
+A row $h_i$ plays different roles in this operation. When position $i$ needs information, the program forms a vector $Q_i$, called its \emph{query}. To decide how much to use from position $j$, it compares that query with a vector $K_j$, the \emph{key} of position $j$. The vector that enters the average is $V_j$, the \emph{value} at that position. There is a reason to allow the key and value to differ. A feature that tells us a word is in the margin is useful in deciding where to look. The information we want to carry forward is which word we found there.
+
+The head learns a matrix for each role. In this example each matrix is $d$ by $d$ and is the same at every position. Thus
+\[
+ Q=HW_Q,\qquad K=HW_K,\qquad V=HW_V .
+\]
+To compute coordinate $k$ of $Q_i$, multiply each entry $H_{ir}$ by the corresponding entry $(W_Q)_{rk}$ in column $k$ and add the products. In symbols, $Q_{ik}=\sum_{r=1}^d H_{ir}(W_Q)_{rk}$. The same operation with different weights gives the key and value.
+
+\subsection{A Calculation at the Row Label}
+The score for using position $j$ at position $i$ is a scaled dot product,
+\[
+ S_{ij}=\frac{Q_iK_j^\top}{\sqrt d}
+       =\frac{1}{\sqrt d}\sum_{r=1}^d Q_{ir}K_{jr}.
+\]
+The superscript $\top$ turns the row $K_j$ into a column. For a particular query we turn the permitted scores into weights by the same softmax operation that gave us the probabilities of the sides,
+\[
+ A_{ij}=
+ \begin{cases}
+ e^{S_{ij}}/\sum_{k=0}^{i}e^{S_{ik}}, & j\le i,\\
+ 0,&j>i.
+ \end{cases}
+\]
+Here the alternatives are positions in the input. Later, when we predict the answer, the alternatives will be words in the vocabulary.
+
+For an example you can work through, let $d=2$, $Q_2=(\sqrt2,0)$ and let the first coordinates of $K_0,K_1,K_2$ be $0,\log 2,0$. Their second coordinates make no contribution to the dot products. The scaled scores are $0,\log 2,0$, so their exponentials are $1,2,1$. Dividing by their sum gives weights $1/4,1/2,1/4$. If the values are $(0,1),(2,1),(0,1)$, the head returns
+\[
+ (AV)_2=\tfrac14(0,1)+\tfrac12(2,1)+\tfrac14(0,1)=(1,1).
+\]
+Change the value at the cue to $(-2,1)$, holding the scores fixed. The result becomes $(-1,1)$. The first coordinate can carry the distinction we used in the hand calculation. The second stays at one because all the values agree there. A large attention weight by itself tells us little about the effect on the prediction. We also need to know what the value contains and how the subsequent computation uses it.
+
+\subsection{The Scale of the Scores}
+Why divide by $\sqrt d$? Suppose we increase the number of coordinates in the query and key. Even if the products are as often positive as negative, a sum with more terms can have larger fluctuations. We can measure the size of the fluctuations of a random quantity $X$ about its mean $\mu=\mathbb E X$ by averaging $(X-\mu)^2$. This average is the \emph{variance}. Its square root, the \emph{standard deviation}, has the same units as $X$. For a variable with mean zero the variance is simply $\mathbb E X^2$.
+
+At initialisation, suppose the coordinates of a query and a key are independent, with mean zero and variance one, including independence between the vectors. If $X_r=Q_{ir}K_{jr}$, independence gives $\mathbb E X_r=0$ and $\mathbb E X_r^2=\mathbb E Q_{ir}^2\,\mathbb E K_{jr}^2=1$. Expanding the square of the sum gives
+\[
+ \mathbb E\left(\sum_r X_r\right)^2
+ =\sum_r\mathbb E X_r^2+2\sum_{r<s}\mathbb E[X_rX_s]=d.
+\]
+For $r\ne s$, the expectation of the product factors into $\mathbb E X_r\,\mathbb E X_s=0$. Only the $d$ squares contribute to the average. The standard deviation of the unscaled score is therefore $\sqrt d$. Dividing by it gives unit variance under these assumptions. A large difference between scores can give nearly the entire softmax weight to a single position because a difference of $a$ multiplies the ratio of the weights by $e^a$. We would like to avoid making that choice by accident when we change the width. In the program both vectors are derived from $H$. Measure the score distribution if you need to know how well the independence calculation describes your initialisation.
+
+\section{From the Average to a Word Probability}
+Keep the original row as well as the contribution from attention by adding them. This addition is called a \emph{residual connection}. Write
+\[
+ Z=H+AV,\qquad L=ZW .
+\]
+The output matrix $W$ has $d$ rows and a column for each token. Its column for \emph{left} determines the score, or \emph{logit}, $L_{i,1}$ of that word at position $i$. For example, if $Z_2=(1,1)$, columns $(1,0)^\top$ and $(-1,0)^\top$ give the two sides logits $1$ and $-1$. The ratio of their probabilities is $e^2$. To obtain the probability of \emph{left} itself you also need the other columns. If each gives logit zero, the probability is $e/(e+e^{-1}+4)$.
+
+The following program carries out the computation for a \emph{batch}, a group of entries used together to calculate an update. Each array of representations has an additional leading index identifying the entry.
+\lstinputlisting[language=Python,firstline=1,lastline=30,caption={The Forward Computation and the Mean Loss}]{code/attention.py}
+
+To follow the shapes, take the image copy and set $d=16$ as in the program. The array \texttt{tokens} has shape $(4,5)$ because we include every outcome of the two tosses and keep the whole entry. The slices named \texttt{x} and \texttt{y} both have shape $(4,4)$. The former omits the end, the latter the start. The lookup \texttt{p['E'][x]} replaces each identifier by a row of length 16, producing shape $(4,4,16)$.
+
+In \texttt{k.transpose(0,2,1)} the entry index stays in place and the last two indices exchange places. Multiplying by the queries gives an array of shape $(4,4,4)$. Its indices mean entry, predicting position and position being read, in that order. Since the lengths happen to coincide, inspecting the shape would fail to detect an interchange of those indices. Try selecting only the first entry. The result should have shape $(1,4,4)$ and equal the first slice of the original result.
+
+The array \texttt{future} marks the forbidden cells in Figure~\ref{shift}. Replacing their scores by $-\infty$ makes their exponentials zero. At least the diagonal is available. The program subtracts the largest score in each row before exponentiation. This multiplies numerator and denominator by the same factor and makes every exponent non-positive. If a mask excluded the whole row, the subtraction would involve $-\infty-(-\infty)$. When you add padding to a batch you must decide how the computation handles such rows.
+
+The variable \texttt{ids} selects the logit of the recorded target for each entry and position. For a vector of logits $l$ and target $y$, taking the negative logarithm of the softmax gives
+\[
+ -\log\frac{e^{l_y}}{\sum_j e^{l_j}}=\log\sum_j e^{l_j}-l_y.
+\]
+The line that computes \texttt{nll} uses this expression. The subsequent weighted mean lets us omit a prediction from the loss by giving it weight zero. This changes what we charge the model for. It leaves the information available to the other positions unchanged.
+
+\section{The Derivative of the Loss}
+In the calculation with a single parameter we could write down the loss as a function of $s$ and differentiate it. Here a change to an embedding can change a key used at several positions, as well as the query and value at its own position. I find it easier to start at the loss and work backwards, keeping the derivative with respect to each intermediate result. Suppose an intermediate number $v$ depends on a parameter $s$, and the loss depends on $s$ only through $v$. A small change in $s$ changes $v$ at rate $dv/ds$. The loss in turn changes at rate $d\ell/dv$ for a change in $v$. Multiplying gives $d\ell/ds=(d\ell/dv)(dv/ds)$. If $s$ enters through several intermediate numbers, we add the contributions through each of them. Working backwards lets us reuse $d\ell/dv$ for every parameter that helped produce $v$. This use of the chain rule for differentiation is called \emph{backpropagation}.
+
+When we vary one entry of a matrix and hold the others fixed, we write the derivative with the symbol $\partial$. The array of these partial derivatives with respect to the parameters is the \emph{gradient}.
+
+Write $\bar X$ for the array with entries $\partial\ell/\partial X_{ij}$ when $\ell$ is the scalar loss and $X$ a matrix. Start with the expression for the loss of one target above. The derivative of the log of the sum with respect to $l_k$ is $e^{l_k}/\sum_j e^{l_j}$. The derivative of the term $-l_y$ is $-1$ if $k=y$ and zero otherwise. Hence
+\[
+ \bar l_k=q_k-\mathbf1_{\{k=y\}},
+\]
+where $q_k$ is the predicted probability. This is the derivative $p_s-1$ we encountered at the start of the chapter for a correct score with unit derivative with respect to $s$. For the mean loss, multiply each row of these derivatives by the row's weight divided by the sum of the weights. That is what the program does with \texttt{w}.
+
+\subsection{The Derivative of a Shared Matrix}
+For the moment consider just one entry. In $L=ZW$ the weight $W_{rk}$ appears in $L_{ik}=\sum_s Z_{is}W_{sk}$ at every position $i$. At position $i$ its coefficient is $Z_{ir}$. The chain rule requires us to add the contributions from all those uses,
+\[
+ \bar W_{rk}=\sum_i Z_{ir}\bar L_{ik}.
+\]
+On the other hand, $Z_{ir}$ affects every output token score at position $i$, giving $\bar Z_{ir}=\sum_k \bar L_{ik}W_{rk}$. In matrix form these equations read
+\[
+ \bar W=Z^\top\bar L,\qquad \bar Z=\bar LW^\top .
+\]
+For a batch we also sum $\bar W$ over entries because every entry used the same matrix. In the program \texttt{einsum('bti,btj->ij', z, dl)} multiplies entries with matching $b,t$ and sums over both indices. The remaining indices identify the weight.
+
+An addition sends the incoming derivative down each summand, since the derivative of $a+b$ with respect to either argument is one. Thus $Z=H+AV$ gives a direct contribution $\bar Z$ to $\bar H$ and sends $\bar Z$ into the product $AV$. Applying the matrix rule to that product gives $\bar A=\bar ZV^\top$ and $\bar V=A^\top\bar Z$.
+
+\subsection{A Change in an Attention Score}
+In one permitted row put $a_j=e^{s_j}/D$ with $D=\sum_r e^{s_r}$. Changing $s_k$ affects the denominator of every weight. Differentiating the quotient gives
+\[
+ \frac{\partial a_j}{\partial s_k}
+ =\frac{\mathbf1_{\{j=k\}}e^{s_j}}{D}
+ -\frac{e^{s_j}e^{s_k}}{D^2}
+ =a_j(\mathbf1_{\{j=k\}}-a_k).
+\]
+Multiply by $\bar a_j$ and sum over $j$. The indicator selects a single term in the first sum, leaving
+\[
+ \bar s_k=\sum_j\bar a_j a_j\mathbf1_{\{j=k\}}
+          -a_k\sum_j\bar a_j a_j
+        =a_k\left(\bar a_k-\sum_j a_j\bar a_j\right).
+\]
+Add these derivatives over $k$. The result is zero because $\sum_k a_k=1$. This is a useful check. Increasing all the scores by the same amount leaves the probabilities unchanged. A forbidden score, replaced by a constant before this calculation, has derivative zero.
+
+We can now follow $S=QK^\top/\sqrt d$ back to the queries and keys. Applying the product rule and undoing the transpose gives
+\[
+ \bar Q=\bar S K/\sqrt d,\qquad
+ \bar K=\bar S^\top Q/\sqrt d .
+\]
+Since $H$ supplied all the projections, its complete derivative is
+\[
+ \bar H=\bar Z+\bar QW_Q^\top+\bar KW_K^\top+\bar VW_V^\top .
+\]
+The program initialises \texttt{dh} with the direct contribution, then adds the contributions of the projections.
+\lstinputlisting[language=Python,firstline=31,lastline=52,caption={The Backward Computation}]{code/attention.py}
+
+At the input we have a final instance of parameter sharing. For $(0,1,3,1)$ the derivative of $E[1]$ includes $\bar h_1+\bar h_3$. The call to \texttt{np.add.at} adds both contributions. If you read the old row twice into a temporary array, add the contributions separately and write both copies back, the last write can erase the first. Chapter~\ref{rd:reverse} returns to this issue when the same table also supplies the output weights.
+
+\section{Checks on the Training Program}
+A small loss can result from allowing the model to read a target. It can also result from a correct learning rule. These possibilities require a test of what the model could read as well as a test of the derivative.
+
+\subsection{A Numerical Check on the Derivative}
+Choose a matrix $\theta$ from the model and a matrix $v$ of the same shape. Hold all other parameters fixed and let $f(t)=\ell(\theta+tv)$. Differentiation at zero gives $f'(0)=\sum_{ij}\bar\theta_{ij}v_{ij}$, a number we can obtain from the backward computation. We can estimate it independently from the losses at small positive and negative values of $t$.
+
+Indeed, for a smooth $f$ with bounded third derivative near zero,
+\[
+ f(\pm\epsilon)=f(0)\pm\epsilon f'(0)+\tfrac12\epsilon^2 f''(0)+O(\epsilon^3).
+\]
+Subtract and divide by $2\epsilon$. The constant and quadratic terms cancel and the error is of order $\epsilon^2$. An excessively small $\epsilon$ introduces another problem: the machine has to subtract two almost equal rounded losses. I use double precision and $\epsilon=10^{-5}$ here. A directional test checks a weighted sum of entries. Errors in separate entries can cancel, so if you suspect a particular row, try a direction supported on that row.
+
+\lstinputlisting[language=Python,firstline=54,lastline=78,caption={Entries, Finite-Difference Derivative Check and Visibility Test}]{code/attention.py}
+
+\subsection{A Change to the Recorded Answer}
+The last lines change the suffix beginning at the row label and test the earlier predictions. I would also make the change proposed in Chapter~\ref{first}. The following function uses the blind copy and exchanges identifiers 1 and 2 in the answer field by subtracting each from 3.
+\lstinputlisting[language=Python,firstline=45,lastline=52,caption={Target Modification Under an Unchanged Prefix}]{code/prediction.py}
+The first assertion includes the logits that predict the answer. The second checks that the changed word affected the next row for these particular parameters. A model that ignored every input would pass the first assertion. The second test gives us evidence that the intervention reached the computation.
+
+\section{The Course of Training}
+Run \texttt{python3 code/attention.py} from the directory containing \texttt{book.tex}. For each copy the model starts with the same randomly initialised matrices. The seed fixes the initial draw so you can repeat it. A call to \texttt{objective} uses all the equally probable entries. Consequently the gradient in this experiment is the exact gradient of the population mean. In an ordinary run you estimate it from the examples in the current batch.
+
+\lstinputlisting[language=Python,firstline=80,caption={Training and the Exchange of the Seating Plans}]{code/attention.py}
+
+The update in the inner loop applies the rule we derived for $s$ to every parameter. All the derivatives were computed before the loop began. Recomputing the gradient after changing each matrix would define a different procedure.
+
+You can follow the image run in \texttt{code/prediction.py}. Each row below uses the parameters after the indicated number of updates. The loss columns are in nats.
+\begin{center}\small
+\begin{tabular}{rrrr}\toprule
+Updates & Mean over all targets & Mean at the answer & Mean answer probability\\\midrule
+0 & 1.88769 & 1.83919 & 0.16088\\
+1 & 1.71023 & 1.77640 & 0.17156\\
+10 & 0.88539 & 1.19943 & 0.30744\\
+100 & 0.18199 & 0.01886 & 0.98132\\
+600 & 0.17396 & 0.00130 & 0.99870\\\bottomrule
+\end{tabular}
+\end{center}
+At initialisation the mean probability of the answer is close to $1/6$. In the hand calculation it was $1/2$. We have asked the network to discover, among other things, that a row label is an impossible answer. The answer loss is the mean of the negative logarithms of the assigned probabilities. Taking the negative logarithm of the last column would in general give you a different value.
+
+\begin{center}\small
+\begin{tabular}{lrrrr}\toprule
+&\multicolumn{2}{c}{Nats per target}&\multicolumn{2}{c}{Mean answer probability}\\
+Copy & Best possible & Trained & Original & Exchanged\\\midrule
+Text & 0.34657 & 0.34933 & 0.99748 & 0.99748\\
+Image & 0.17329 & 0.17396 & 0.99870 & 0.00059\\
+Blind & 0.34657 & 0.34695 & 0.49974 & 0.49974\\\bottomrule
+\end{tabular}
+\end{center}
+The blind model has a slightly smaller mean loss than the text model. It came closer to the common minimum. If the decision concerned recovery of the missing word, I would choose the text model over the blind model. The answer columns give the reason. For the image model I would also want the exchange test. The fall in the probability assigned to the original answer when the pixels change places tells me the model uses the drawing.
+
+In these runs every possible entry occurred in training. What if the next seating plan is drawn slightly higher on the page? Our representation admits no such drawing. To study that question we would have to enlarge the set of possible inputs and reserve some of them for evaluation. Section~\ref{lab} works through a related experiment in which the withheld examples contain combinations that the model never saw during training.
+
+\section{The Row Label as Evidence}\label{seat:confound}
+
+Let us return to the window seat in Chapter~\ref{first}. Suppose a friend sends you a booking log. Every entry for row A shows the left seat free. Every entry for row B shows the right seat free. She has taken care to send you as many entries for A as for B. She wants to know how well your model reads the seating plans.
+
+Consider these rules for supplying the missing word.
+\begin{itemize}
+\item Look at the row label. Write \emph{left} for A and \emph{right} for B.
+\item Look at the drawing. Write the side of the seat without a cross.
+\end{itemize}
+The rules agree on every entry she gave you. You could put aside half her log before training and still be unable to distinguish the rules by the answers they give on the other half. What entry would you ask her to bring you?
+
+I would like to see row A with the right seat free. I would also like to see row B with the left seat free. The recorded answer must agree with the drawing in each case. In the preceding exchange experiment we left the old answer in place to measure the change in its probability. Here we are asking for a prediction on a perfectly good entry.
+
+\subsection{A Change in the Distribution of Entries}
+
+Call A with left and B with right the \emph{usual} combinations. Let $f$ be the fraction of usual combinations in the training log. I shall keep the labels equally frequent and arrange the entries in the following proportions.
+\begin{center}
+\begin{tabular}{lccr}\toprule
+Row & Left free & Right free & Total\\\midrule
+A & $f/2$ & $(1-f)/2$ & $1/2$\\
+B & $(1-f)/2$ & $f/2$ & $1/2$\\\midrule
+Total & $1/2$ & $1/2$ & $1$\\\bottomrule
+\end{tabular}
+\end{center}
+Read the first row. Given A, the probability that the left seat is free is $(f/2)/(1/2)=f$. A blind model that has learnt this distribution will therefore assign probability $f$ to \emph{left}. Given B it will assign the same probability to \emph{right}. At $f=0.9$ its best possible mean loss on the answer is
+\[
+ -0.9\log(0.9)-0.1\log(0.1)=0.32508\text{ nats}.
+\]
+A blind model can now get nine answers out of ten right. It can do so without ever having received a picture.
+
+Now suppose the booking service assigns the first passenger a seat by tossing a fair coin. The side left free is independent of the row label. Keep the trained model fixed. The cost of an unusual answer is still $-\log(0.1)$, but we pay it half the time. The expected loss becomes
+\[
+ -\tfrac12\log(0.9)-\tfrac12\log(0.1)=1.20397\text{ nats}.
+\]
+This exceeds the $\log 2$ nats we would pay by assigning equal probabilities to the sides. If somebody showed you only the new loss you might suspect a fault in the training program. The predictor in this calculation learnt the original distribution exactly.
+
+\subsection{The Experiment}
+
+You can make the change in the log without creating a larger file. Give the usual entries weight $f$ each and the others weight $1-f$ each. The sum of the entry weights is two. After normalisation their proportions are the ones in the table. All positions of an entry receive the same weight, so the relative cost of the answer within the entry is unchanged.
+
+\lstinputlisting[language=Python,firstline=6,lastline=20,caption={Training with a Correlation Between the Label and the Answer}]{code/booking.py}
+
+In \texttt{usual} I subtract 3 from the identifier of the label and 1 from the identifier of the answer. Both A and \emph{left} then give zero. Both B and \emph{right} give one. The comparison is true for precisely the entries on the diagonal of the table. When $f=1$ the other entries are still in the arrays, but they have zero weight in the derivative. No operation in our head mixes entries of the batch, so leaving them there cannot affect a prediction on the diagonal.
+
+Run \texttt{python3 code/booking.py}. I obtained the following losses in nats at the answer. The columns headed Usual and Unusual average within the respective groups. If these averages are $a$ and $b$, the column headed Original gives $fa+(1-f)b$. Balanced gives $(a+b)/2$, the mean under the new booking rule.
+\begin{center}\small
+\begin{tabular}{lrrrrr}\toprule
+Input & $f$ & Usual & Unusual & Original & Balanced\\\midrule
+Blind & 1.0 & 0.00086 & 7.52282 & 0.00086 & 3.76184\\
+Blind & 0.9 & 0.10561 & 2.30564 & 0.32561 & 1.20562\\
+Blind & 0.5 & 0.69411 & 0.69325 & 0.69368 & 0.69368\\
+Image & 1.0 & 0.00143 & 1.27566 & 0.00143 & 0.63854\\
+Image & 0.9 & 0.00074 & 0.00507 & 0.00117 & 0.00291\\
+Image & 0.5 & 0.00130 & 0.00130 & 0.00130 & 0.00130\\\bottomrule
+\end{tabular}
+\end{center}
+
+Compare the blind run at $f=0.9$ with your calculation. The small excesses over 0.32508 and 1.20397 have different interpretations. On the original distribution the first number is a lower bound. On the balanced distribution the second is the cost of a particular predictor. A model that learnt the old association less accurately might do better under the new booking rule.
+
+Now read the image row at $f=1$. The loss on the usual entries would have given me little reason to ask for more training data. On the unusual entries the loss is 1.27566 nats. The training data allowed the model to use either rule or some combination of them. When I gave the unusual entries a share of the training weight, their loss fell to 0.00507. The program used the same arrays in both runs. What changed was whether a disagreement between the rules could contribute to an update.
+
+\subsection{A Repeat with Different Initial Parameters}
+
+I used the same initial parameters for the rows of this table. If the training log leaves the choice of a rule open, could the initial values of the parameters affect that choice? In the program \texttt{seed} specifies where to start the sequence of pseudorandom numbers used to initialise the matrices. I changed the seed, trained on the friend's log, then went back to the same initial matrices and trained with $f=0.9$. The last part of the program prints the results of these paired experiments.
+
+\begin{center}\small
+\begin{tabular}{rrrrr}\toprule
+&\multicolumn{2}{c}{$f=1$}&\multicolumn{2}{c}{$f=0.9$}\\
+Seed & Usual & Unusual & Usual & Unusual\\\midrule
+71 & 0.001431 & 1.275656 & 0.000741 & 0.005070\\
+72 & 0.000957 & 5.035981 & 0.001140 & 0.005289\\
+73 & 0.000802 & 5.563236 & 0.000759 & 0.006127\\
+74 & 0.001067 & 7.660221 & 0.000667 & 0.003555\\
+75 & 0.000970 & 7.342312 & 0.000826 & 0.007262\\
+76 & 0.000974 & 4.631166 & 0.000964 & 0.007118\\
+77 & 0.000759 & 7.440333 & 0.000475 & 0.005303\\
+78 & 0.001431 & 0.890432 & 0.000816 & 0.006619\\\bottomrule
+\end{tabular}
+\end{center}
+
+Suppose I had kept the model with the least loss on the friend's entries. I would have chosen seed 77. On the entries I had to ask her for, its loss is 7.440333 nats. Compare this with seed 78. You would have had difficulty distinguishing the models from their answers on the original log.
+
+There is a temptation to recommend seed 78. We have just used the unusual entries to select it. We would now need fresh evidence for any claim about how well the selected model predicts new cases. I would spend the effort on finding examples where the rule based on the label gives the wrong answer. The loss on these examples fell in every paired comparison when we let them contribute to training. At $f=0.9$ they are training examples. If the next question concerns a bus with three seats on each side of the aisle, we still have to obtain a seating plan for that bus and decide how to represent it.
+
+\chapter{The Choice of Training Objective}\label{objectives}
+Take the text entry from Chapter~\ref{first} and cover the word in the margin. You can fill it in by reading the completed sentence beside it. Yet we charged the best possible text model a bit for predicting that same word. Was the calculation wrong?
+
+We had asked the model to predict the margin entry before it reached the sentence. You have just used the sentence to recover the margin entry. By allowing you to read further I changed the problem. This distinction becomes important when a researcher tells you that a change in the training procedure has halved the loss.
+
+An \emph{objective} is the quantity we choose the parameters to minimise or maximise. For the training program of Chapter~\ref{head} we minimised the mean negative log probability of the next token. To specify a new prediction objective I have to tell you what you may observe when you make a prediction and how I shall score the result. A change to either can change even the best attainable loss.
+
+\section{Prediction and Reconstruction}
+A program that generates a booking entry from left to right can use the probabilities it learnt during causal training. Start with a marker, draw a token from the predicted distribution, append that token and repeat. Such a program is called a \emph{decoder}. For instance, after it has written a cue and a label, the prefix contains both. If its next prediction uses the cue correctly, it will produce a consistent entry even when the cue itself was chosen at random.
+
+The generator needs to learn when to stop. We gave it a target for the end of an entry. In preparing longer documents you will often have to stop reading because an input array is full. If you insert an end marker at every such cut, the program will learn from examples in which a document ends in the middle of a sentence. I would record the reason for the cut so that I can distinguish a document end from the end of the space available for this example.
+
+For reconstruction, let the program read the whole damaged entry. A network that produces a representation of each position using the available context on both sides is a \emph{bidirectional encoder}. To train it you can take an intact entry, keep a copy of the original tokens and obscure selected positions. A special token, written $*$ below, can indicate that a word is missing. The original token at that position supplies the target.
+
+\begin{center}
+\begin{tabular}{llc}\toprule
+Entry supplied & Target & Best probability for the target\\\midrule
+$(0,*,3,1,5)$ & cue & 1\\
+$(0,1,3,*,5)$ & answer & 1\\
+$(0,*,3,*,5)$ & cue & $1/2$\\
+$(0,*,3,*,5)$ & answer & $1/2$\\\bottomrule
+\end{tabular}
+\end{center}
+The table uses the text copy without a picture. The word that survives in either of the first two entries determines the missing one. If I want the model to learn to locate the free seat in a drawing, I would sometimes hide both occurrences. Otherwise copying the visible occurrence solves the problem.
+
+\subsection{A Loss on the Selected Positions}
+Let $M$ be the nonempty set of positions selected for prediction and $\tilde x$ the damaged entry. The model assigns probabilities $q_{\theta,i}(\cdot\mid\tilde x)$ at position $i$. For a fixed number of selected positions the mean loss for this example is
+\[
+ -\frac1{|M|}\sum_{i\in M}\log q_{\theta,i}(x_i\mid\tilde x).
+\]
+Here $|M|$ denotes the size of the set. In masked language modelling as in BERT~\cite{bert}, the procedure that selects targets can also vary the way the selected inputs are corrupted. Keep the original target identifiers before making the changes.
+
+In the last entry of the table, a model can give the best probability for each missing word and still generate an impossible entry. To see this, sample the two words independently from those probabilities. The possible pairs are $(1,1),(1,2),(2,1),(2,2)$, each with probability $1/4$. The middle pairs disagree. In the original log the only pairs are $(1,1)$ and $(2,2)$ with probability $1/2$ each. The separate probabilities at the two positions, called their \emph{marginal probabilities}, agree in the two distributions. Their joint probabilities differ.
+
+If you draw the cue first and supply the result to a model trained to recover an answer from a visible cue, the correct conditional probability for the matching answer is one. This yields the right joint distribution. It costs another model evaluation. For a long passage you have to decide which missing words can be recovered together without spoiling the dependencies you care about.
+
+\subsection{Missing Passages}
+In the span corruption procedure used in T5~\cite{t5}, a \emph{span} is a consecutive passage selected for removal. Replace each removed passage by a distinct marker, called a sentinel. The encoder reads what remains. A decoder then generates the missing passages, using the sentinels to identify them. Here is an example in which the subscripts identify the sentinels.
+\begin{center}\small
+\begin{tabular}{ll}\toprule
+Original & seat A is free and seat B is taken\\
+Encoder input & seat $s_1$ and seat $s_2$\\
+Decoder target & $s_1$ A is free $s_2$ B is taken $s_3$\\\bottomrule
+\end{tabular}
+\end{center}
+When predicting \emph{taken}, the decoder has access to the earlier passage \emph{A is free}. During training the shift of Chapter~\ref{first} supplies the correct earlier words. At generation time an error in the first passage can affect the reconstruction of the second.
+
+\section{Visibility Within a Prefix}
+Suppose a user supplies an entire page and asks for a completion. You can allow each position on the supplied page to use every other position on that page. All of it will be available when the first word of the completion is needed. After that word, each new prediction must depend only on the supplied page and the completion as far as it has been written.
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.39cm,y=.39cm,font=\small\sffamily]
+\foreach \dx/\title in {0/Causal,10/Bidirectional,20/Fixed prefix}{
+\begin{scope}[xshift=\dx*.39cm]
+\foreach \i in {0,...,6}{\foreach \j in {0,...,6}{
+\pgfmathtruncatemacro{\ok}{(\j<=\i)||(\dx==10)||((\dx==20)&&(\j<3))}
+\ifnum\ok=1 \fill[teal!75] (\j,-\i) rectangle ++(.9,.9);
+\else \fill[ink!8] (\j,-\i) rectangle ++(.9,.9);\fi}}
+\node at (3.5,2){\title};
+\end{scope}}
+\end{tikzpicture}
+\caption{The coloured cells in each row show which input positions the model may use at that position. In the right panel the prefix occupies the first three columns. The last prefix row predicts the first word of the completion.}\label{obj:visible}
+\end{figure}
+
+Read the right panel of Figure~\ref{obj:visible} from the top. The first position can read the second. We must therefore exclude the prediction of the second token from the ordinary next-token loss at the first position. Otherwise the predictor has access to its own target. The first completion token, on the other hand, lies outside the visible prefix. We can charge for predicting it from the last prefix row.
+
+There is a less obvious way to expose a target. Suppose one layer allows position 0 to read position 2. A later layer lets position 1 read position 0 but forbids it to read position 2 directly. Can position 1 predict token 2 without having seen it? The representation at position 0 may already contain it. Trace the permitted dependencies back through all the layers when deciding which predictions are legal. The mask of the last layer alone cannot answer this question.
+
+\section{Masked Diffusion}
+The example with two hidden words suggests a method of generation. Begin with missing words, fill some of them, then use the partially completed entry to predict the rest. The model will have to work with sparse context at the beginning and with nearly complete text towards the end. We can give it practice at different stages by varying the extent of damage during training.
+
+Let $t$ be a number chosen uniformly from $(0,1)$. Given $t$, independently replace each of $T$ tokens by the mask symbol with probability $t$. At a small $t$ most words survive. At a large $t$ the model seldom sees an intact neighbour. To relate this construction to a process evolving in time, draw a uniform number $u_i$ once for each position. At time $t$ mask position $i$ if $u_i\le t$. Once the position is masked it stays masked as $t$ increases. This property gives the process its name, \emph{absorbing-mask diffusion}.
+
+One training objective for this process~\cite{llada} is
+\[
+ \mathcal J(\theta)=\mathbb E_{x,t,M}\left[
+ -\frac1{Tt}\sum_{i\in M}\log q_{\theta,i}(x_i\mid\tilde x,t)\right].
+\]
+The average now includes the choice of the intact example $x$, the time $t$ and the random set $M$ of masked positions. Why does the denominator contain $Tt$ when we know exactly how many positions we masked?
+
+Fix $x$ and $t$. Write $I_i$ for the indicator of the event $i\in M$ and $\ell_i$ for the loss on token $i$ given the damaged input. If $I_i=0$ its contribution is zero. The other case has probability $t$. Consequently
+\[
+ \mathbb E\left[\frac{I_i\ell_i}{t}\,\middle|\,x,t\right]
+ =\frac{t}{t}\mathbb E[\ell_i\mid x,t,I_i=1].
+\]
+We have averaged over the masks at the other positions without assuming that the loss is independent of them. Adding over positions and dividing by $T$ gives the mean of these conditional expectations.
+
+Consider a document containing just one target. At $t=0.1$ a masked draw contributes $10\ell_1$ and occurs with probability $0.1$. An empty draw contributes zero. Dividing by the observed number of masks on a nonempty draw and returning zero otherwise would instead give an expectation of $0.1\ell_1$. Discarding empty draws and drawing a fresh $t$ each time also changes the distribution of the retained times. You should settle which average you want before deciding what to do with an empty draw.
+
+\begin{lstlisting}[caption={A Draw from the Masked Objective}]
+keep an unmodified copy of the T targets
+draw t uniformly from (0, 1)
+for each target position i:
+    replace its input by MASK with probability t
+if no position was masked:
+    return zero contribution for this example
+predict the original tokens from the damaged input and t
+sum negative log probabilities at the masked positions
+return the sum divided by (T * t)
+\end{lstlisting}
+
+\subsection{Generation in Blocks}
+Block diffusion~\cite{bd} groups consecutive positions into blocks. When working on a block, the model has access to the completed earlier blocks and to those words of the current block that have already been revealed. You can train on several blocks together by maintaining a clean copy for use as earlier context and a damaged copy for prediction.
+
+For example, imagine that the cue and row label form one block and the answer and end marker form the next. A query predicting the answer may read the clean cue. It must see the damaged version of its own block. Giving that query the clean current block would expose the answer. You can store a completed block's keys and values for reuse if its representations depend only on information that remains fixed during the later evaluations.
+
+A particular order of revealing tokens defines a succession of conditional predictions. Changing the order according to the model's confidence changes the sampling procedure. When comparing costs, specify how you scored the sequence and how many model evaluations you needed to produce it. Wang et al.~\cite{gap} examine the effect of scoring and architectural choices on comparisons with autoregressive training. I would first score the same saved parameters under both procedures. Any difference at this stage required no further training. Then change the architecture and compare the runs under a common scoring rule.
+
+\section{Retrieval During Pretraining}
+Return to the railway station in the preface. You ask which bus goes to the park. The city guide has a table listing the buses that leave the station and their destinations. If we have the table when you ask your question, we can teach the model to look up the answer.
+
+A \emph{retrieval system} accepts a query and returns records from a collection. An index is a data structure that lets the system find candidate records without comparing the query with the entire collection each time. In RETRO~\cite{retr} the document is divided into consecutive passages called chunks, and the model uses retrieved neighbours. In a causal experiment you can use a completed passage to retrieve evidence for the next one. If you construct the query from the passage to be predicted, even the choice of which page to return may disclose the answer. Check for copies of that passage in the index as well as in the training collection.
+
+Let us distinguish a query that the program constructs for the model from one we want the model to learn to write. Ponkshe et al.~\cite{search} study pretraining with searches against a local index. Suppose we have stored the following exchange in the training data.
+\begin{center}\small
+\begin{tabular}{lll}\toprule
+Source & Contents & Predict these words?\\\midrule
+User & Which bus goes from the station to the park? & No\\
+Model & Find the park in the station timetable & Yes\\
+Index & Park, bus 38 & No\\
+Model & Take bus 38 & Yes\\\bottomrule
+\end{tabular}
+\end{center}
+I have assumed that the user supplies the question and a search program supplies the result. The model has to write the query and the answer. The tokens of the result therefore have zero weight as targets. They must still be available as inputs. If the answer loss changes when the model reads a different entry in the table, the derivative of that loss can change the parameters that process the retrieved text. This is the distinction between a loss weight and a visibility mask in Chapter~\ref{head}.
+
+For a test, prepare a new timetable in which bus 41 goes to the park. Keep the question fixed and supply the new timetable. If the answer is still 38, inspect the record the search program returned. Did it retrieve the old timetable? Did it find the new entry and the model ignore it? I would also try changing only the bus to the lake. A model that changes its answer every time I change a number in the table may never have located the row for the park.
+
+You need the edition of each page, the association between a heading and its column, and a record of how the page entered the collection to do this experiment. Those details are easy to discard when extracting text. Before we follow a page through extraction and tokenisation, let us assemble the matrix geometry, normalisation calculus and floating-point operation counts that every subsequent chapter uses to judge the cost and stability of a design.
+
+\chapter{Matrix Calculus, Spectral Geometry and Compute Accounting}\label{foundations}
+Chapter~\ref{head} followed a scalar loss backwards through a single attention head of width $d=16$. Later parts of this monograph scale that calculation to decoders with tens of thousands of hidden coordinates, low-rank latent caches, matrix-preconditioned optimisers and trillions of training tokens. Whenever an engineering choice later in the book appears mysterious, whether excluding token embeddings from weight decay to stop early-layer loss spikes or replacing a vocabulary table to save quadratic attention operations, the reason reduces to one of three elementary calculations: how a matrix stretches space along orthogonal directions, how vector normalisation transforms incoming derivatives, and how many multiply-add operations a forward and backward step execute per token. Let us derive all three here so we never have to invoke them on trust.
+
+\section{Column Spaces, Low-Rank Bottlenecks and Orthogonal Factors}\label{math:svd}
+A matrix $W\in\mathbb R^{m\times n}$ maps a column vector $x\in\mathbb R^n$ to $Wx=\sum_{j=1}^n x_j w_j$, a linear combination of the columns $w_1,\ldots,w_n$ of $W$. The set of all vectors reachable as $x$ varies over $\mathbb R^n$ is the \emph{column space} (or image) of $W$, and the maximum number of linearly independent columns is the \emph{rank} of $W$, written $\operatorname{rank}(W)\le\min(m,n)$.
+
+Suppose we factor a wide projection $W\in\mathbb R^{d\times d}$ through an intermediate width $r<d$ as $W=AB^\top$, where $A,B\in\mathbb R^{d\times r}$. For any input row $h\in\mathbb R^{1\times d}$,
+\[
+ hW=(hA)B^\top .
+\]
+Every output row is a combination of the $r$ rows of $B^\top$, so $\operatorname{rank}(AB^\top)\le r$. Storing $A$ and $B$ requires $2dr$ parameters rather than $d^2$, and when we cache the compressed vector $c=hA\in\mathbb R^{1\times r}$ across sequence positions instead of the full $d$-dimensional key and value vectors, memory per token drops by a factor of $d/r$. Multi-head latent attention in Chapter~\ref{long} and low-rank adaptation~\cite{lora} both rest on this bottleneck. Its price is geometric: any distinction between two inputs $h$ and $h'$ whose difference satisfies $(h-h')A=0$ vanishes permanently before $B^\top$ acts.
+
+To measure how strongly a general matrix $M\in\mathbb R^{m\times n}$ stretches different directions, recall that a matrix $U\in\mathbb R^{m\times m}$ is \emph{orthogonal} when its columns are mutually perpendicular unit vectors, so $U^\top U=I_m$ and $\|Uz\|_2=\|z\|_2$ for every $z\in\mathbb R^m$. Every real matrix $M$ admits a \emph{singular value decomposition} (SVD)
+\[
+ M=U\Sigma V^\top=\sum_{i=1}^{\min(m,n)}\sigma_i u_i v_i^\top ,
+\]
+where $U\in\mathbb R^{m\times m}$ and $V\in\mathbb R^{n\times n}$ are orthogonal and $\Sigma$ is zero off its main diagonal, with non-negative \emph{singular values} $\sigma_1\ge\sigma_2\ge\cdots\ge 0$ on the diagonal. Geometrically, multiplying a vector by $M^\top$ projects onto the orthonormal input directions $v_i$, scales coordinate $i$ by $\sigma_i$, and places the result along the orthonormal output directions $u_i$. The largest singular value $\sigma_1=\max_{\|z\|_2=1}\|Mz\|_2$ is the \emph{spectral norm} $\|M\|_{\mathrm{op}}$, while the Euclidean norm of all entries satisfies $\|M\|_F^2=\sum_{i,j}M_{ij}^2=\sum_i\sigma_i^2$ because orthogonal transformations preserve sums of squares.
+
+\subsection{Polar Orthogonalisation and Newton-Schulz Iterations}\label{math:ns}
+In gradient descent, a momentum matrix $G=\sum_{i=1}^r\sigma_i u_i v_i^\top$ often has one or two huge singular values and many small ones. Updating $W\leftarrow W-\eta G$ then moves parameters almost entirely along the dominant rank-one direction $u_1 v_1^\top$, starving the remaining coordinates until $\eta$ is made small enough to avoid overshooting along $u_1 v_1^\top$. Suppose instead we replace every positive singular value $\sigma_i>0$ by $1$, mapping $G$ to its orthogonal \emph{polar factor}
+\[
+ \operatorname{Polar}(G)=\sum_{i:\sigma_i>0}u_i v_i^\top .
+\]
+Among all matrices $Q$ with orthonormal columns (when $m\ge n$ and $\operatorname{rank}(G)=n$), $\operatorname{Polar}(G)=UV^\top$ maximises the inner product $\operatorname{tr}(Q^\top G)=\sum_i\sigma_i(U^\top QV)_{ii}$, because each diagonal entry of the orthogonal product $U^\top QV$ is at most $1$, with equality when $Q=UV^\top$.
+
+Computing an exact SVD on a GPU requires sequential householder bidiagonalisation and stalls Tensor Cores. We can approximate $UV^\top$ using matrix multiplications alone. First divide $G$ by $\|G\|_F$ (or an upper bound on $\sigma_1$) so that every singular value of $X_0=G/\|G\|_F$ lies in $(0,1]$. Notice that for any $X=U\Sigma V^\top$,
+\[
+ XX^\top X = U\Sigma V^\top V\Sigma^\top U^\top U\Sigma V^\top = U\Sigma^3 V^\top ,
+\]
+and by induction $(XX^\top)^k X = U\Sigma^{2k+1}V^\top$. Any odd polynomial $p(\sigma)=a\sigma+b\sigma^3+c\sigma^5$ applied independently to each scalar singular value therefore corresponds to the matrix step
+\[
+ X_{t+1}=aX_t + b(X_t X_t^\top)X_t + c(X_t X_t^\top)^2 X_t = \bigl(aI + (bI + cG_t)G_t\bigr)X_t,
+ \qquad G_t=X_t X_t^\top .
+\]
+For example, the classical cubic Newton-Schulz map $p(\sigma)=\tfrac32\sigma-\tfrac12\sigma^3$ satisfies $1-p(\sigma)=(1-\sigma)^2(1+\tfrac12\sigma)$, so the distance to $1$ squares at every step near $\sigma=1$ (quadratic convergence), while small singular values grow by factor $3/2$ per step. Choosing quintic coefficients $(a,b,c)=(3.4445,-4.7750,2.0315)$ as in Muon~\cite{smuon} steepens the slope $a\approx 3.44$ near zero so tiny singular values reach a tight neighbourhood of $1$ in five iterations, at the cost of three Tensor Core matrix multiplications per iteration. Running \texttt{python3 code/frontier\_checks.py} verifies this iteration against exact SVD polar decomposition.
+
+\section{Vector-Jacobian Products and Normalisation Gradients}\label{math:vjp}
+Let $y=f(x)$ map $x\in\mathbb R^d$ to $y\in\mathbb R^m$. Its \emph{Jacobian} matrix $J(x)\in\mathbb R^{m\times d}$ stores $J_{ij}(x)=\partial y_i/\partial x_j$. When a scalar loss $\ell$ has already been differentiated back to the outgoing cotangent vector $\bar y=(\partial\ell/\partial y_1,\ldots,\partial\ell/\partial y_m)^\top$, the chain rule gives
+\[
+ \bar x_j=\frac{\partial\ell}{\partial x_j}=\sum_{i=1}^m\frac{\partial\ell}{\partial y_i}\frac{\partial y_i}{\partial x_j}=\bigl(J(x)^\top\bar y\bigr)_j .
+\]
+Reverse-mode automatic differentiation never materialises the $m\times d$ matrix $J(x)$ when a direct formula for the \emph{vector-Jacobian product} (VJP) $v\mapsto J(x)^\top v$ costs $O(d)$ operations.
+
+Let us apply this rule to \emph{root-mean-square layer normalisation} (RMSNorm)~\cite{rms}, used before every attention and feedforward sublayer in modern decoders. Given a row vector $x\in\mathbb R^d$, a small stabiliser $\varepsilon>0$ and a learnt gain vector $\gamma\in\mathbb R^d$, define
+\[
+ r(x)=\sqrt{\frac1d\sum_{k=1}^d x_k^2+\varepsilon},\qquad \hat x_i=\frac{x_i}{r(x)},\qquad y_i=\gamma_i\hat x_i .
+\]
+Compared with full LayerNorm~\cite{lnorm}, which first subtracts the mean $\mu=\frac1d\sum_k x_k$ and divides by $\sqrt{\frac1d\sum_k(x_k-\mu)^2+\varepsilon}$, RMSNorm omits mean centring and saves one reduction pass over shared memory without harming language-modelling perplexity.
+
+Let us differentiate $\hat x$ with respect to $x$. Since $r^2=\frac1d\sum_k x_k^2+\varepsilon$, implicit differentiation gives $2r\,(\partial r/\partial x_j)=\frac2d x_j$, so $\partial r/\partial x_j=x_j/(dr)$. By the quotient rule on $\hat x_i=x_i/r$,
+\[
+ \frac{\partial\hat x_i}{\partial x_j}
+ =\frac{\mathbf1_{\{i=j\}}r - x_i\frac{x_j}{dr}}{r^2}
+ =\frac1r\left(\mathbf1_{\{i=j\}}-\frac{x_i x_j}{d r^2}\right)
+ \simeq \frac1r\left(\mathbf1_{\{i=j\}}-\frac{\hat x_i\hat x_j}{d}\right),
+\]
+where the last step holds whenever $\varepsilon\ll\frac1d\|x\|_2^2$. Multiplying by the incoming cotangent $g_i=\gamma_i\bar y_i$ and summing over $i$ yields the $O(d)$ reverse pass
+\[
+ \bar x_j=\frac1{r(x)}\left(g_j-\frac{x_j}{d\,r(x)^2}\sum_{i=1}^d x_i g_i\right),\qquad \bar\gamma_i=\hat x_i\bar y_i .
+\]
+
+Look closely at the factor $1/r(x)=\sqrt d/\|x\|_2$ sitting in front of $\bar x$ (at $\varepsilon=0$). Two properties follow immediately:
+\begin{enumerate}
+\item \textbf{Radial Zero-Derivative Direction.} If $g$ is parallel to $x$ ($g=cx$), then $\sum_i x_i g_i=c\|x\|_2^2=cd\,r^2$ (at $\varepsilon=0$), so the bracket becomes $cx_j-cx_j=0$. Scaling $x$ up or down leaves $\hat x=x/r(x)$ unchanged, so RMSNorm projects away the radial component of the gradient.
+\item \textbf{Inverse-Norm Gradient Amplification.} Along every direction $g$ orthogonal to $x$ ($\sum_i x_i g_i=0$), the Jacobian acts as simple division by $r(x)$: $\bar x = g/r(x)$. If weight decay shrinks the token embedding table $E$ by a factor of $10$ during a long run, the forward output $\hat x$ entering Layer~1 looks identical in magnitude, yet the backward gradient $\bar x$ flowing into the embeddings and early residual stream increases by a factor of $10$. That exact $1/r(x)$ amplification explains a recurring stability puzzle in frontier pretraining~\cite{olmo2,smolplay}: applying standard AdamW weight decay to token embeddings slowly erodes $\|E[x_t]\|_2$, drives early-layer gradient norms upward, and triggers sudden loss spikes hundreds of billions of tokens into training. Excluding embedding parameters from weight decay eliminates this drift at its source.
+\end{enumerate}
+
+\section{Parameter Counts and the $6ND$ Compute Ledger}\label{math:flops}
+Every subsequent chapter compares designs at fixed training compute, measured in floating-point operations (FLOPs). By convention in numerical linear algebra and accelerator specifications, one scalar multiply-add $c\leftarrow c+a\cdot b$ counts as \emph{two FLOPs} (one multiplication and one addition).
+
+Consider a single linear projection $Y=XW$ without bias, where $X\in\mathbb R^{B_{\text{tok}}\times d_{\text{in}}}$ holds $B_{\text{tok}}$ token vectors in a batch and $W\in\mathbb R^{d_{\text{in}}\times d_{\text{out}}}$ contains $N_W=d_{\text{in}}d_{\text{out}}$ parameters.
+\begin{itemize}
+\item \textbf{Forward Pass ($2N_W$ FLOPs per Token).} Each of the $B_{\text{tok}}d_{\text{out}}$ entries of $Y$ is an inner product of length $d_{\text{in}}$, costing $2d_{\text{in}}$ FLOPs. Total forward work is $2B_{\text{tok}}d_{\text{in}}d_{\text{out}}=2B_{\text{tok}}N_W$, or $2N_W$ FLOPs per token.
+\item \textbf{Backward Pass ($4N_W$ FLOPs per Token).} Section~2.5 derived the two reverse-mode products $\bar X=\bar Y W^\top$ and $\bar W=X^\top\bar Y$. The first multiplies $(B_{\text{tok}}\times d_{\text{out}})$ by $(d_{\text{out}}\times d_{\text{in}})$, costing $2B_{\text{tok}}N_W$ FLOPs. The second multiplies $(d_{\text{in}}\times B_{\text{tok}})$ by $(B_{\text{tok}}\times d_{\text{out}})$, costing another $2B_{\text{tok}}N_W$ FLOPs.
+\end{itemize}
+Adding forward and backward passes gives $6N_W$ FLOPs per token for every dense matrix parameter active on that token (or $8N_W$ if full activation checkpointing recomputes the forward matmul once during backpropagation). Across a corpus of $D$ tokens and a dense network whose active matrix parameters total $N$, matrix projections consume $6ND$ FLOPs~\cite{kap,chi}. Note that a token embedding lookup $E[x_t]$ retrieves one row rather than multiplying by a one-hot vector in hardware, so input embeddings contribute zero forward multiply-adds and one sparse scatter-add backward, whereas the output logit projection $ZW_{\text{out}}\in\mathbb R^{B_{\text{tok}}\times V}$ executes a genuine dense matrix product costing $6dV$ FLOPs per token.
+
+\subsection{Quadratic Attention Operations and Intra-Document Masking}\label{math:attflops}
+Attention adds operations that contain no learnt weights at all: the score matrix $S=QK^\top/\sqrt a$ and the value average $O=AV$. Suppose a decoder has $L$ blocks, $h$ query heads of width $a$ (commonly $ha=d$), and evaluates a causal document of length $T$. Within one head, row $i\in\{0,\ldots,T-1\}$ need only interact with permitted causal keys $j\le i$, giving $T(T+1)/2\simeq T^2/2$ causal query-key pairs (or $T^2$ entries if a dense unmasked tile is evaluated before masking; FlashAttention skips masked upper-triangular tiles, so hardware work tracks the causal triangle $T^2/2$ up to tile granularity).
+\begin{itemize}
+\item Forward causal $QK^\top$ and $AV$: each of the $T^2/2$ pairs performs a dot product of length $a$ ($2a$ FLOPs) for scores and a scalar-vector update of length $a$ ($2a$ FLOPs) for values, totalling $2(T^2/2)(2a)=2aT^2$ FLOPs per head, or $2LhaT^2$ FLOPs across $L$ layers and $h$ heads.
+\item Backward causal $\bar Q,\bar K,\bar V$ and $\bar A$: differentiating $O=AV$ requires $\bar A=\bar OV^\top$ and $\bar V=A^\top\bar O$ ($2aT^2$ FLOPs per head), and differentiating $S=QK^\top/\sqrt a$ requires $\bar Q=\bar SK/\sqrt a$ and $\bar K=\bar S^\top Q/\sqrt a$ ($2aT^2$ FLOPs per head), totalling $4LhaT^2$ FLOPs backward.
+\end{itemize}
+Forward plus backward causal attention over a single document of length $T$ therefore costs $6LhaT^2$ FLOPs per document, or $6LhaT$ FLOPs per token (equivalently $6LdT$ when $ha=d$; implementations that evaluate full $T\times T$ unmasked products double this to $12LdT$, which is why you must always state whether your kernel skips upper-triangular tiles when comparing throughput tables).
+
+Now observe what happens when a better tokeniser shortens a document from $T$ tokens to $T'=(1-s)T$ tokens ($0<s<1$) under \emph{intra-document causal masking}, where packed documents do not attend across document boundaries:
+\begin{align*}
+ C_{\text{proj}}(T') &= (1-s)\cdot 6N_{\text{active}}T, \\
+ C_{\text{attn}}(T') &= 6Lha\bigl[(1-s)T\bigr]^2 = (1-s)^2\cdot 6LhaT^2 .
+\end{align*}
+Linear projection work drops by $(1-s)$, while intra-document quadratic attention work drops by $(1-s)^2$. Holding packed window width fixed without resetting the causal mask at document boundaries would charge $(1-s)$ on both terms, underestimating the compute saved on long documents. With these identities established, we are ready to inspect how raw text and web archives become token sequences.

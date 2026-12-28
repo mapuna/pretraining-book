@@ -1,0 +1,124 @@
+\chapter{Exact Reverse-Mode Derivatives and Depth Scaling}\label{rd:reverse}
+You are checking the derivative of an embedding table distributed over several devices. On the device that owns the row for \emph{left} you find a nonzero derivative. You look through the batch. The word occurs in the input. So you replace every occurrence of the word and try again. The derivative is still there. Should you report an error?
+
+Go back to the output of the decoder. Even when the answer is \emph{right}, we have asked for a probability of \emph{left}. If the model puts too much probability on it, the loss increases. With tied weights the parameter you were inspecting helps to determine this probability. We can calculate the contribution from the output even in the absence of a lookup.
+
+For example, let a hidden state be $(2,-1)$, and consider a single scored position. If the probability of \emph{left} is 0.2 and the target is another word, the derivative with respect to its logit is 0.2. The logit is the dot product of this hidden state and the row for \emph{left}. Holding the hidden state fixed gives a derivative $0.2(2,-1)=(0.4,-0.2)$ for the row. This is the part we would miss by sending derivatives to the owners of the input words alone.
+
+Now put the word back at the beginning, middle and end of the example. I shall use identifier 1 for it and write the input as $(1,2,1,3,1)$. I number the positions from one in this calculation.
+
+Let us follow row 1 through one training step. We will use the decoder of Chapter~\ref{block} with two query heads, a shared key and value head, and a single block. I omit the position rotations for the first calculation. We will see where their derivatives enter.
+
+\section{The Derivative of a Shared Embedding}
+Write $E$ for the $V$ by $d$ table, $I$ for the matrix with a one in column $i_t$ of row $t$ and zeros elsewhere, and $H$ for the final normalised hidden states. The input and logits are $X=IE$ and $Z=HE^\top$. Put a bar over an array to denote the derivative of the scalar mean loss with respect to its entries. For targets $y_t$ and fixed nonnegative weights $w_t$ with $W=\sum_t w_t>0$,
+\[
+ \bar Z_{tj}=\frac{w_t}{W}\left(p_{tj}-{\bf1}_{y_t=j}\right),
+ \qquad p_{tj}=\frac{\exp Z_{tj}}{\sum_k\exp Z_{tk}}.
+\]
+Differentiating $Z$ gives $dZ=(dH)E^\top+H(dE)^\top$. Take the entrywise inner product with $\bar Z$ and collect the coefficients of $dH$ and $dE$. After propagating $\bar H$ back to $X$, the input contributes another term from $dX=I\,dE$. Hence
+\begin{equation}\label{rd:tied}
+ \bar H=\bar ZE,\qquad \bar E=\bar Z^\top H+I^\top\bar X.
+\end{equation}
+The second term in row 1 is the sum of the derivatives at positions 1, 3 and 5. The first includes every scored position, even one at which 1 was absent from both input and target. If you replace the input identifiers by other words, the hidden states change too. To isolate the two contributions, make two equal copies of the table, differentiate once with respect to each copy and add the results before taking an optimiser step. Two independent Adam updates would apply two different denominators to the summands.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily,
+ b/.style={draw=ink,rounded corners=2pt,minimum height=.78cm,minimum width=1.42cm,fill=ink!3},
+ f/.style={-{Stealth},draw=ink},r/.style={-{Stealth},draw=forgePurple,thick}]
+\node[b] (e) at (0,0) {$E$};
+\node[b] (x) at (2.4,0) {$IE$};
+\node[b] (h) at (5.3,0) {$H$};
+\node[b] (z) at (8,0) {$HE^\top$};
+\node[b] (l) at (10.3,0) {Loss};
+\draw[f] (e)--(x);\draw[f] (x)--node[above]{Block}(h);
+\draw[f] (h)--(z);\draw[f] (z)--(l);
+\draw[f] (e.north)--++(0,.85)-|(z.north);
+\draw[r] (x.south)--++(0,-.62)-|node[pos=.24,below]{$I^\top\bar X$}(e.south);
+\draw[r] (z.south)--++(0,-1.44)-|node[pos=.22,below]{$\bar Z^\top H$}([xshift=-.42cm]e.south);
+\end{tikzpicture}
+\caption{The two contributions to a tied table. The lower arrows show the destinations of the derivatives. Each device adds the contributions belonging to the rows it owns.}
+\end{figure}
+
+\subsection{A Distributed Normaliser}
+For one position let $J_r$ be the vocabulary rows on rank $r$. The ranks share the same hidden vector $h$. Each rank forms its local maximum and the group takes the maximum $m$ of those numbers. A sum across ranks then gives
+\[
+ S=\sum_r\sum_{j\in J_r} e^{z_j-m},\qquad
+ u=\sum_r {\bf1}_{y\in J_r}z_y,\qquad
+ \ell=m+\log S-u .
+\]
+In the expression for $u$ a rank without the target contributes zero without indexing its local array. The two sums can travel together. Construct the local columns of $\bar Z$ from $m,S$ and the target. Each rank has its part of $\bar Z^\top H$. The derivative of the replicated hidden state requires a sum of the partial products $\bar Z_{:J_r}E_{J_r:}$. Averaging those products divides the answer by the number of vocabulary partitions. This reduction and the reduction across data replicas in Chapter~\ref{sys:distribution} have different meanings.
+
+Test the implementation with the maximum and the target on different ranks. Include a row with two equal maxima, a vocabulary size indivisible by the group size and a padding column with a deliberately large stored value. Exclude padding before computing the maximum and the sum. Otherwise that column can absorb most of the probability even though it can never be the target.
+
+\section{Derivatives Through Residual Connections}
+Consider one row $x$ entering RMS normalisation with gain $a$. Write $r^2=\epsilon+x^\top x/d$ and $y=a\odot x/r$, using column vectors for this calculation. Differentiating $r^2$ gives $2r\,\mathrm d r=2x^\top \mathrm d x/d$. Substitution gives
+\[
+ \mathrm d y=\frac{a\odot \mathrm d x}{r}
+ -\frac{(a\odot x)(x^\top\mathrm d x)}{d\,r^3}
+ +\frac{x\odot\mathrm d a}{r}.
+\]
+With $w=a\odot\bar y$ this gives
+\[
+ \bar x=\frac w r-\frac{x(x^\top w)}{d\,r^3},
+ \qquad \bar a=\sum_t \bar y_t\odot x_t/r_t .
+\]
+In particular $x^\top\bar x=\epsilon x^\top w/r^3$. At zero $\epsilon$ and nonzero $x$ the derivative is perpendicular to $x$. A test that omits the second term in $\bar x$ will usually fail this identity.
+
+Return to row matrices. Denote the state after attention by $Y$ and its normalisation by $T$. The second residual addition is
+\[
+ S=TU,\quad B=TW,\quad G=\operatorname{SiLU}(S)\odot B,\quad R=Y+GC .
+\]
+Start with $\bar R$ from the final normalisation. We obtain $\bar C=G^\top\bar R$ and $\bar G=\bar R C^\top$. Putting $P=\sigma(S)$ and differentiating $S\odot P$ gives
+\begin{align*}
+ \bar S&=\bar G\odot B\odot P\odot[1+S\odot(1-P)],\\
+ \bar B&=\bar G\odot\operatorname{SiLU}(S),\qquad
+ \bar T=\bar S U^\top+\bar B W^\top .
+\end{align*}
+The matrix derivatives are $T^\top\bar S$ and $T^\top\bar B$. Add the derivative through the normalisation of $Y$ to the unchanged $\bar R$. Omitting the unchanged term disconnects the direct dependence of $R$ on $Y$.
+
+\subsection{A Pair of Shared Heads}
+For head $i$ write $A_i$ for its causal attention probabilities, $D_i$ for its derivative at the head output, and $Q_i,K,V$ for its projected inputs. The two heads read the same $K,V$. For $P_i=D_iV^\top$, the derivative of the score in row $t$, column $j$ is
+\[
+ (M_i)_{tj}=(A_i)_{tj}\left[(P_i)_{tj}-\sum_k(A_i)_{tk}(P_i)_{tk}\right].
+\]
+The formula gives zero at a masked entry. With head dimension $a_h$ the three input derivatives are
+\[
+ \bar Q_i=M_i K/\sqrt{a_h},\quad
+ \bar K=\sum_i M_i^\top Q_i/\sqrt{a_h},\quad
+ \bar V=\sum_i A_i^\top D_i .
+\]
+A rotation $q'_t=R_tq_t$ contributes $R_t^\top\bar q'_t$ at the unrotated query. For a rotation shared by all uses of a key, apply its transpose to the sum of the key derivatives at that position. The first residual addition contributes $\bar Y$ directly to $\bar X$. We can now use equation~\eqref{rd:tied}.
+
+\lstinputlisting[language=Python,firstline=17,lastline=30,caption={Backward Pass for Shared Key-Value Heads and Scattered Embedding Lookups}]{code/calculus.py}
+
+In \texttt{code/calculus.py} I used width four, feedforward width six, a vocabulary of seven and the five input positions at the start of this chapter. The largest absolute difference from automatic differentiation over eleven parameter arrays was $1.11\cdot10^{-16}$ in double precision. The largest absolute entry of the lookup contribution alone was $0.10639$. A test that examined the loss without taking a derivative would have missed its omission.
+
+\section{A Change of Depth}\label{rd:depth}
+Chapter~\ref{systems} gives two ways of obtaining the same initial residual increment. Let $f(x)$ be the input to the last linear projection of a branch and let $a=(2L)^{-1/2}$ for $L$ blocks. In one program add $aWf(x)$ to $x$. In the other add $Uf(x)$ with $U=aW$ initially. If $G$ is the derivative with respect to the effective matrix $U$, then $\bar W=aG$. A gradient descent step of size $\eta$ on $W$ changes the effective matrix by $-\eta a^2G$. The same step on $U$ changes it by $-\eta G$. Matching the first step requires a rate $\eta a^2$ on $U$.
+
+For the first bias-corrected Adam step with zero initial moments, omit decay and take $a>0$. The effective change through $W$ in one coordinate is
+\[
+ -\eta a\frac{aG}{|aG|+\epsilon}
+ =-\eta a\frac{G}{|G|+\epsilon/a}.
+\]
+An exact first-step match on $U$ requires both a rate $\eta a$ and a denominator offset $\epsilon/a$. With decoupled weight decay match the multiplicative shrinkage separately. If you clip the whole gradient vector before taking the step, the two parameterisations can give different clipping coefficients. Check this before attributing a difference to the adaptive denominator.
+
+\subsection{A Measurement Through the Stack}
+For a branch $x_{j+1}=x_j+a_jF_j(x_j)$ put $J_j=\partial F_j/\partial x_j$. An incoming derivative $v$ becomes $v+a_jJ_j^\top v$. Its squared norm changes by
+\[
+ 2a_j v^\top J_j^\top v+a_j^2\|J_j^\top v\|^2.
+\]
+Even if the last projection was centred at initialisation, $v$ depends on the forward computation. Dropping the first term requires an argument about that dependence. You can measure both terms with a vector and a reverse pass through the branch. A norm ratio close to one for this $v$ says little about the largest singular value of the product of all the Jacobians.
+
+I ran \texttt{code/depth.py} on three sequences of sixteen width-32 vectors with independent standard normal inputs and regression targets. The two programs use the same initial matrices before the rescaling. All block parameters take one ordinary gradient step of size 0.01 on mean squared error. The column headed $q$ gives the norm of the input derivative divided by the norm of the output derivative. The last two columns give the RMS change in the output of the stack.
+\begin{center}\small
+\begin{tabular}{rrrrr}\toprule
+Blocks & $q$ & $\|\bar U\|/\|\bar W\|$ & Explicit $a$ & Scaled weights\\\midrule
+2 &1.0190&2&0.000193&0.000452\\
+8 &1.0121&4&0.000188&0.001454\\
+32&1.0133&8&0.000174&0.005472\\\bottomrule
+\end{tabular}
+\end{center}
+The derivative ratio uses the first attention output matrix. At depth 32 the two programs agree on their initial outputs to within $10^{-12}$. Their RMS changes differ by a factor of about 31. The factor 64 derived for a single effective projection need not hold for the output, since other matrices also change and the network composes the changes.
+
+When transferring a recipe, first vary depth at fixed width, then width at fixed depth. Keep a fourth combination with both increased for a prediction. At each size measure changes in the logits on the same examples before and after one step, then measure the loss after a fixed number of training targets. If only the fourth combination fails, inspect interactions between the two scaling rules. Mlodozeniec et al.~\cite{rddepth} treat batch size and duration as additional variables in transfer. The calculation above gives a unit test for one convention in such an experiment.

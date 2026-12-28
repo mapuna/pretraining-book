@@ -1,0 +1,437 @@
+\chapter{Data Mixtures, Multi-Stage Curricula and Synthetic Rewriting}\label{d:mix}
+
+In Chapter~\ref{d:catalog} we replaced an ordinary web page by a mathematics page and tracked the change in scored targets. Suppose you have now promised a colleague that one tenth of the predictions in a 600-billion-token run will come from city guides, yet tokenising your entire archive yields 900 billion targets from general prose, 90 billion from code and only 10 billion from guides. Uniform sampling across tokens would give guides one prediction in a hundred; reaching $10\%$ requires repeating scarce domains while downsampling abundant ones.
+
+Let $D$ be total predicted tokens in the run, $w_i$ the target share for domain $i$ ($\sum_i w_i=1$) and $U_i$ the unique eligible targets in one pass through domain $i$. Mean epoch exposure on domain $i$ is $e_i=Dw_i/U_i$: at $D=600\text{B}$ and $w=(0.70,0.20,0.10)$, prose receives $0.47$ passes, code $1.33$ passes and guides $6.0$ passes. Remember to distinguish document draw probabilities $q_i$ from token shares $w_i$: when domain $i$ averages $\ell_i$ scored targets per document, drawing documents with probability $q_i$ yields long-run token share $w_i=q_i\ell_i/\sum_j q_j\ell_j$, so achieving token share $w_i$ requires $q_i\propto w_i/\ell_i$ (and accounting separately for unscored image patches that still consume attention FLOPs). Likewise, temperature-smoothed multinomial weights $w_i=U_i^\alpha/\sum_j U_j^\alpha$ ($\alpha\in[0,1]$) depend on domain taxonomy: splitting one guide collection into four sub-catalogues doubles its combined weight at $\alpha=1/2$, so fix the domain tree before tuning $\alpha$.
+
+\section{Multi-Epoch Repetition, DoReMi Group DRO and Multi-Stage Curricula}\label{d:curricula}
+
+Sampling $U$ documents with replacement leaves $(1-1/U)^U\simeq 1/\mathrm{e}$ untouched after one nominal epoch while visiting others three or four times; always shuffle without replacement within each pass and scale source pools down proportionally in pilot runs ($1\%$ of $U_i$ for a $1\%$ compute pilot) so a 6-billion-token pilot experiences the same six-epoch repetition on guides as the 600-billion-token main run. Muennighoff et al.~\cite{drepeat} found up to four epochs nearly lossless against fresh web data up to 9B parameters, whereas higher repetition on narrow factual domains memorises specific surface strings and degrades generalisation, an effect modelled explicitly across 39 sources by MARINER~\cite{dmariner}.
+
+\subsection{DoReMi and Excess-Loss Group Distributionally Robust Optimisation}
+
+Minimising raw worst-domain validation loss $\max_d\ell_d(\theta)$ fails immediately because domains have different irreducible entropies $H(p_d)$: a corpus of random numerical tables has high irreducible entropy even when learnt perfectly, whereas templated legal boilerplate has tiny entropy even under a mediocre model. Xie et al.~\cite{ddoremi} subtract domain entropy baselines in \emph{DoReMi} by first training a small reference model $\theta_{\text{ref}}$ on a baseline mixture, then training a proxy model $\theta$ of the same small size against an adversarial domain-weight vector $\alpha\in\Delta^K$ that maximises \emph{excess token loss} over the reference:
+\[
+ \min_\theta \max_{\alpha\in\Delta^K}\sum_{d=1}^K \alpha_d\bigl(\ell_d(\theta)-\ell_d(\theta_{\text{ref}})\bigr).
+\]
+At step $t$, given batch per-domain mean excess losses $s_d^{(t)}=\max\bigl(0,\ell_d(\theta^{(t)})-\ell_d(\theta_{\text{ref}})\bigr)$, DoReMi updates domain weights via exponentiated gradient ascent mixed with a uniform exploration floor $\varepsilon/K$ (implemented and verified in \texttt{code/frontier\_checks.py}):
+\[
+ \tilde\alpha_d^{(t+1)}=\frac{\alpha_d^{(t)}\exp\bigl(\eta_\alpha s_d^{(t)}\bigr)}{\sum_{j=1}^K\alpha_j^{(t)}\exp\bigl(\eta_\alpha s_j^{(t)}\bigr)},
+ \qquad
+ \alpha_d^{(t+1)}=(1-\varepsilon)\tilde\alpha_d^{(t+1)}+\frac{\varepsilon}{K},
+\]
+and takes the time-averaged trajectory $\bar\alpha=\frac1T\sum_{t=1}^T\alpha^{(t)}$ as the static mixture for the large target run. Always audit $\theta_{\text{ref}}$'s coverage: if $\theta_{\text{ref}}$ never saw a low-resource script, its high loss inflates $s_d$ initially and shifts weight aggressively onto that script.
+
+\subsection{Three-Stage Pretraining Curricula, Mid-Training and 50B Annealing Ablations}
+
+Frontier runs rarely hold a static mixture from step zero to release. Instead, modern schedules such as OLMo~2~\cite{olmo2}, Llama~3~\cite{llama}, DeepSeek-V3~\cite{ds} and SmolLM3~\cite{smollm3,smolplay} couple a Warmup-Stable-Decay (WSD) learning-rate schedule (Chapter~\ref{systems}) with a three-stage data curriculum:
+\begin{enumerate}
+\item \textbf{Stage~1 (Broad Foundation, $70\%$ to $85\%$ of tokens, stable peak LR):} diverse classifier-filtered web prose (FineWeb-Edu, DCLM), multilingual web (FineWeb2) and broad source code build general world knowledge and representation geometry while keeping high-repetition specialist corpora below 2 to 4 epochs.
+\item \textbf{Stage~2 (Quality Upsampling, $10\%$ to $20\%$ of tokens, stable or stepped LR):} tighten web classifier thresholds (e.g.\ educational score $3\to 4+$) and raise shares of curated mathematics (\texttt{FineMath-4+}, MegaMath~\cite{dmegamath}), verified code (\texttt{Stack-Edu}, Fill-in-the-Middle~\cite{dfim} serialisations $\langle\mathrm{prefix}\rangle P\langle\mathrm{suffix}\rangle S\langle\mathrm{middle}\rangle M$ split cleanly on valid UTF-8 byte boundaries) and textbooks.
+\item \textbf{Stage~3 (Mid-Training / Annealing Decay, final $5\%$ to $10\%$ of tokens, LR decay to near zero):} inject pristine domain data, instruction-formatted Q\&A pairs, programmatic arithmetic verifications and explicit chain-of-thought reasoning traces (such as OpenThoughts or Nemotron reasoning subsets~\cite{smolplay,olmo}) alongside sequential long-context extension stages (Chapter~\ref{long}). Because the learning rate is decaying, gradient noise falls and the model locks in high-precision mathematical, coding and reasoning behaviours without catastrophic forgetting of Stage~1 knowledge, contrast Stern et al.~\cite{dppt}, where spending early pre-pretraining compute on narrow synthetic stories~\cite{dtiny} washed out once natural web training resumed.
+\end{enumerate}
+
+This WSD decay phase also provides a fast experimental control~\cite{olmo2,smolplay}: \emph{late-checkpoint annealing ablations}. Rather than training two 3B models from scratch for 500B tokens to compare \texttt{FineMath} against \texttt{MegaMath}, branch from a saved multi-trillion-token stable-LR checkpoint and run a fast 50-billion-token linear LR decay mixing $40\%$ of the base mixture with $60\%$ of each candidate dataset. Annealing probes rank high-skill math, code and reasoning datasets reliably at roughly $1\%$ of a full run's GPU hours, leaving full from-scratch pilots for broad web-filter changes whose representation effects accumulate over trillions of tokens.
+
+\section{Marginal Source Value and Constrained Response Surfaces}\label{mr:value}
+
+Suppose the transport department sends you route-change notices and a colleague recommends giving them $10\%$ of the token budget. At fixed total compute, adding a source displaces another source, and its marginal value depends strongly on what remains in the base mixture.
+
+\subsection{Interaction Effects Across Base Web Mixtures}
+
+In Section 4.5 of DataComp-LM~\cite{ddclm}, Li and colleagues trained models on text drawn from Common Crawl. For each of several ways of selecting web text, they also tried a mixture retaining 67 percent web text and using the remaining 33 percent for a collection that included books, code and question answering. Consider two rows of their Table 6, at the scale the authors call 1B-1x. The CORE scores on C4 went from 23.7 to 25.9. On DCLM-BASELINE the corresponding change was from 31.1 to 29.9.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=5.1cm,y=.41cm,font=\small\sffamily]
+\foreach \y in {24,26,28,30,32} {
+  \draw[black!15] (-.04,\y)--(1.04,\y);
+  \node[left] at (-.04,\y){\y};}
+\foreach \x in {0,1} \draw[ink!35] (\x,23)--(\x,32.5);
+\draw[very thick,teal] (0,31.1)--(1,29.9);
+\draw[very thick,ochre,dashed] (0,23.7)--(1,25.9);
+\foreach \x/\y in {0/31.1,1/29.9}
+  \fill[teal] (\x,\y) circle (2pt);
+\foreach \x/\y in {0/23.7,1/25.9}
+  \fill[ochre] (\x,\y) circle (2pt);
+\node[anchor=west,teal] at (1.03,29.9){DCLM-BASELINE};
+\node[anchor=west,ochre] at (1.03,25.9){C4};
+\node[below] at (0,22.8){Web only};
+\node[below] at (1,22.8){67 percent web};
+\node[above left] at (0,32.5){CORE};
+\end{tikzpicture}
+\caption{Two substitutions from DataComp-LM~\cite{ddclm}, Table 6. Each segment joins two measurements. The experiment leaves the shape of the response between them undetermined.}
+\label{mr:cross}
+\end{figure}
+
+The estimated benefit of substituting the collection is 2.2 CORE points for the first run and $-1.2$ for the second. The difference of these two changes is $-3.4$ points. An additive model in which a particular substitution always contributes the same number of points would give zero. Figure~\ref{mr:cross} gives a reason to look for an interaction. The four means alone give us no estimate of how much that interaction varies with the initialisation or the draw of web pages.
+
+Even the selection of positive examples for a filter can affect this comparison. In Table 5 of the same paper, at the different 7B-1x scale, the authors kept the top tenth of documents ranked by a text classifier. With a positive sample drawn from OpenHermes 2.5 and ELI5 they report 41.0 on CORE, compared with 37.5 for their approximation to the positive sample used for GPT-3. Changing the retained fraction for the first classifier from ten to fifteen percent lowered CORE to 39.8, while the EXTENDED score changed from 21.4 to 21.5. If you select a threshold by CORE, you should declare which other measurements the selection may sacrifice.
+
+For the notices, choose two versions of the base collection. In the first retain the original editions alone. In the second replace a specified fraction with their corrected editions. For each version train a control and a run replacing ten percent of the base with notices. Keep all four budgets equal and make the replacement at the level of complete instructions. In particular, a correction that moves to the next window when we insert the notice must remain a scored target. Use the same initialisation for all four runs in a group. Repeat the group with independently drawn families and initialisations.
+
+Let $L_{ij}$ be the loss on the same test items in all four conditions, with $i$ indicating the presence of corrected editions and $j$ the presence of notices. A loss reduction is a benefit. The change in that benefit upon supplying corrections is
+\[
+ d=(L_{10}-L_{11})-(L_{00}-L_{01}).
+\]
+Compute one $d$ per group. Common errors due to a difficult test item or an unlucky initialisation may cancel in this difference. If you want uncertainty over training as well as over guides, vary both in the experiment. A hundred thousand test items for a single group still give you only one realization of the training procedure.
+
+I would score the new bus number and the date on which the change takes effect separately. A passenger has a further question. Which bus should she take on the day she travels? Try dates on either side of the change. A model can copy a date correctly without using it to choose the bus. If the guide prints 038 and the timetable prints 38 for the same service, agree on the acceptable answers before scoring.
+
+\subsection{Feasible Mixture Simplices Under Epoch Caps}
+
+Suppose the 600 billion predictions above must include at least 60 per cent prose and 10 per cent code, while capping illustrated city guides at nine passes on average. I use $m$ for the share of this material with maps. With ten billion guide targets available, the upper bound on the guide share is $9(10)/600=0.15$. Write $w=(p,c,m)$ in that order. The feasible region is
+\[
+ p+c+m=1,\qquad p\ge0.60,\quad c\ge0.10,\quad 0\le m\le0.15.
+\]
+A proposal with $m=0.20$ requires either more unique guides or a change to the limit. Rounding a proposed sample to whole sets of guides for a city can violate the limit as well. Test the realized counts after packing.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=23cm,y=18cm,font=\small\sffamily]
+\draw[->] (.065,0)--(.46,0) node[right] {$c$};
+\draw[->] (.065,0)--(.065,.215) node[above] {$m$};
+\fill[teal!10] (.10,0)--(.40,0)--(.25,.15)--(.10,.15)--cycle;
+\draw[thick,teal] (.10,0)--(.40,0)--(.25,.15)--(.10,.15)--cycle;
+\draw[teal,dashed] (.25,.15)--(.20,.20);
+\node[anchor=west] at (.24,.19){$p=0.60$};
+\foreach \x in {.10,.20,.25,.30,.40}
+  \node[below] at (\x,-.002){$\x$};
+\foreach \y in {.05,.10,.15}
+  \node[left] at (.065,\y){$\y$};
+\foreach \x/\y in {.10/0,.40/0,.25/.15,.10/.15,.25/0,.10/.075,.175/.15,.325/.075}
+  \fill[teal] (\x,\y) circle (2pt);
+\fill[ochre] (.20,.10) circle (2.5pt);
+\draw[ochre,-{Latex}] (.20,.10)--(.24,.10);
+\draw[ochre,-{Latex}] (.20,.10)--(.16,.14);
+\end{tikzpicture}
+\caption{The feasible mixtures. At the current recipe $(0.70,0.20,0.10)$ a horizontal move to the right substitutes code for prose. The diagonal arrow substitutes guides for code at constant prose. Boundary points are possible pilot runs.}
+\label{mr:region}
+\end{figure}
+
+Let $f(w)$ be the expected validation loss after training at a specified budget with mixture $w$. For now hold the order rule, architecture and learning rate schedule fixed. Moving a small fraction $\delta$ from code to guides changes $f$ to first order by
+\[
+ \delta\left(\frac{\partial f}{\partial m}
+              -\frac{\partial f}{\partial c}\right).
+\]
+Strictly, the training procedure defines $f$ only on the plane of the mixtures. We can take partial derivatives of a smooth extension off that plane. Two extensions can give different partial derivatives but their differences above agree, because the entire displacement lies in the plane. In Figure~\ref{mr:region} the diagonal move has precisely this direction.
+
+At an interior minimum, both signs of every sufficiently small transfer are feasible. Hence the directional derivative for every such transfer is zero. At the upper limit on guides we can decrease their share but cannot increase it. If a transfer from guides to prose increases loss, the minimum may be on that boundary. You then have an estimate of how valuable it might be to acquire additional guides.
+
+For example, an additional billion distinct targets raises the allowed guide share by $9/600=0.015$. If a local fit predicts a saving of 0.12 nats per unit of share transferred from prose, the projected saving is $0.0018$ nats. This extrapolation assumes that the new guides resemble the existing ones. If the new collection consists of translations of guides you already possess, repeat the calculation assigning shared identifiers to the translated families. I would estimate the effect on the language receiving the translations separately.
+
+\subsection{Scheff\'e Quadratic Mixture Response Surfaces}
+
+We have measured a loss at each mixture we could afford to train. To estimate the loss at a mixture between them, let us fit a function of the shares. Suppose we begin with
+\[
+ c+a_Pw_P+a_Cw_C+a_Mw_M,
+\]
+where the subscripts denote prose, code and guides. Can we learn $c$ from more runs? Add $b$ to each of the $a$'s and subtract $b$ from $c$. The change in the prediction is $b(w_P+w_C+w_M-1)=0$ at every permissible mixture. We could train at all of them and still be unable to distinguish these coefficients.
+
+I drop the intercept. A linear fit would now predict at the midpoint of any two mixtures the average of its predictions at the endpoints. The midpoint may be of particular interest to us. A paragraph in the local newspaper may tell you that the park entrance has moved to Lake Road. To find the bus that stops there you still need the guide. Let us allow the response to depart from a straight line by including products of pairs of shares.
+\begin{equation}
+ \widehat f(w)=\sum_i a_iw_i+\sum_{i<j}b_{ij}w_iw_j.
+ \label{mr:scheffe}
+\end{equation}
+The terms $w_i^2$ can be removed since $w_i^2=w_i-\sum_{j\ne i}w_iw_j$. This is a quadratic mixture model in the form used by Scheff\'e. Mao and Du~\cite{mrsurface} study such fits for data mixtures.
+
+If you can afford to train on one source at a time, the pure-source runs estimate $a_i$. The equal mixture of sources $i,j$ has predicted loss $(a_i+a_j)/2+b_{ij}/4$. Consequently the difference between its loss and the mean of the pure losses estimates $b_{ij}/4$. A negative coefficient indicates a gain relative to this linear interpolation. It can arise when the two sources cover different required words, even without learning a new skill through their combination.
+
+Most of the pure runs violate the bounds in Figure~\ref{mr:region}. Fit the six columns on feasible points instead. In this case the value of $a_i$ extrapolates to a vertex outside the experiment. Interpret the predicted substitutions inside the region. A narrow range of guide fractions can make the quadratic effects hard to estimate even when the design matrix has full rank.
+
+Let $X$ have a row of six features from equation~\eqref{mr:scheffe} for each pilot. With independent errors of variance $\sigma^2$, the least squares coefficient error is $(X^\top X)^{-1}X^\top\epsilon$. Multiplying by its transpose in expectation gives covariance $\sigma^2(X^\top X)^{-1}$. For a proposed transfer whose feature row changes by $v^\top$, the variance of its predicted change is therefore
+\[
+ \sigma^2 v^\top(X^\top X)^{-1}v.
+\]
+You can compute the factor multiplying $\sigma^2$ before you train a single model. Try removing one configuration and check which transfer becomes uncertain. If a key comparison depends on a single pilot, add a nearby configuration or a replicate. In a paired design use the covariance of the paired errors in place of $\sigma^2 I$ in the multiplication. Solving the linear system with a factorization avoids forming an explicit inverse.
+
+\subsection{Rank Correlation Versus Simple Regret Under Selection Noise}
+
+The original RegMix study~\cite{mrreg}, Section 4 and Table 2, fits a predictor to 512 models of about one million parameters each, trained for one billion tokens per model. Its target in that comparison is loss on Pile-CC. On 64 previously unseen mixtures at one billion parameters and 25 billion tokens, the authors report Spearman rank correlations of 0.8801 for linear regression and 0.9712 for the tree ensemble LightGBM. Mao and Du~\cite{mrsurface}, Table 3, reuse the RegMix data. They obtain 0.975 for a sparse quadratic model and 0.962 for their implementation of the tree ensemble on the billion-parameter group. These are separate fits to related data. Do not count them as two independent tests of transfer to a new corpus.
+
+Spearman correlation is the ordinary correlation of ranks. For $n$ untied candidates with differences $d_i$ between their two ranks it equals $1-6\sum_i d_i^2/[n(n^2-1)]$. To see the limitation, interchange the best and tenth best of 64 candidates and leave every other position unchanged. The sum of squares is $2(9^2)$, giving a correlation of about 0.9963. The recipe selected for the large experiment now ranks tenth. The loss paid for this mistake depends entirely on the difference between those two losses.
+
+For a set $\mathcal W$ of target runs let $w_*$ minimise the measured target loss and let $\widehat w$ minimise the predicted loss over the same set. The cost of the decision, expressed in units of loss, is
+\[
+ R=f(\widehat w)-\min_{w\in\mathcal W}f(w).
+\]
+This quantity is called simple regret. If you evaluate only the predicted winner at the target scale you lack the second term. With a limited budget compare the proposed recipe against the existing recipe and at least one rival chosen by a different criterion. Call the result a comparison among those candidates. The best of the untried mixtures could still be better.
+
+A further difficulty is that the apparent winner benefits from the noise in the measurements used to select it. Suppose all candidates have identical true loss and independent Gaussian measurement errors with standard deviation 0.01. The probability that at least one of 100 candidates appears to improve on the true mean by more than 0.02 is $1-\Phi(2)^{100}\simeq0.90$, where $\Phi$ is the standard normal cumulative distribution. This example compares with a known mean. A noisy common baseline or correlated evaluation errors would change the probability. Reserve fresh training seeds and untouched guides for the comparison after selection.
+
+\section{Proxy-Model Mixture Transfer and Context Horizons}\label{mr:transfer}
+
+You have recommended a mixture on the strength of a small-model pilot, only for a colleague to run the target model and find that a discarded mixture wins. Before blaming regression noise, check whether the small proxy lacked the context horizon or capacity required to exploit the signal present in the discarded domain.
+
+\subsection{Edition-Conditioned Routing Across Context Lengths}
+
+An instruction consists of an edition marker $Z$, a destination $X$ and a binary answer $Y$. The answer specifies which of two buses to take. Each of $Z$ and $X$ takes values zero and one. In every source the four contexts $(X,Z)$ are equally frequent. The last word before the answer identifies the destination. The model with one word of context therefore sees $X$ alone. The model with two words of context sees both variables.
+
+Here are the conditional probabilities of answer one. I have constructed the numbers so that the edition is useful in just one training source. The three source names distinguish distributions in the experiment. You should not infer a property of a real corpus from these names.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+Source & $(0,0)$ & $(0,1)$ & $(1,0)$ & $(1,1)$\\
+\midrule
+Prose, $P$ & 0.20 & 0.20 & 0.40 & 0.40\\
+Code, $C$ & 0.40 & 0.40 & 0.70 & 0.70\\
+City guides, $M$ & 0.01 & 0.39 & 0.61 & 0.99\\
+Evaluation & 0.10 & 0.50 & 0.35 & 0.75\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Let $S$ be the first three rows and $r$ the last row. We fit one Bernoulli parameter for each distinguishable context. With exact population frequencies the two-word model learns $q=wS$, since the conditional probability of the source given any context equals its sampling probability. If the four contexts were unequally represented across sources, the weights in this expression would have to depend on the context. The one-word model averages each pair of adjacent entries in $q$ and uses the mean at both positions.
+
+For the one-word model the evaluation means to match are 0.30 and 0.55. With $p=1-c-m$, the first predicted mean is $0.20+0.20c$. Matching 0.30 fixes $c=0.50$. The second mean is $0.40+0.30c+0.40m$. Matching 0.55 then forces $m=0$. Both means are correct at this mixture. By Proposition~\ref{kl} the one-word model cannot lower its loss further.
+
+The two-word model trained on that mixture gives the same answer probabilities for the two editions for each destination. Its additional context buys nothing because we have omitted the only source in which the edition matters. Try $p=0.40$, $c=0$ and $m=0.60$ instead. Its predictions are $0.086,0.314,0.526,0.754$. The average over the two editions is now worse for both destinations, but seeing the edition helps. We can evaluate the net effect without sampling a test set. For the four predicted probabilities $q_j$ the loss in nats per answer is
+\[
+ L(q)=-\frac14\sum_{j=1}^4
+ \left[r_j\log q_j+(1-r_j)\log(1-q_j)\right].
+\]
+It falls from 0.64950 to 0.59160. In this experiment the loss covers only the answer, since the distribution of the two conditioning words is fixed and known.
+
+\subsection{Grid Search Versus Quadratic Surrogate Regret}
+
+For this experiment alone allow all mixtures in increments of 0.05, including the pure sources. There are $1+2+\cdots+21=231$ candidates. Compute the exact optimum for each context length. For a third procedure, give the quadratic fit of equation~\eqref{mr:scheffe} the two-word losses on the three pure sources and their three equal pairwise mixtures. Choose its best predicted mixture on the same grid.
+
+\lstinputlisting[language=Python,firstline=1,lastline=32,caption={Two Context Lengths and the Six Mixture Features}]{code/mixturelab.py}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=9.4cm,y=19cm,font=\small\sffamily]
+\foreach \y in {.60,.65,.70,.75}{
+ \draw[black!18] (0,\y)--(1,\y);
+ \node[left] at (0,\y){$\y$};}
+\draw[->] (0,.575)--(0,.805) node[above right]{Nats per answer};
+\draw[->] (0,.575)--(1.07,.575);
+\foreach \x in {0,.2,.4,.6,.8,1}\node[below] at (\x,.575){$\x$};
+\draw[teal,thick,mark=* ,mark size=1.2pt] plot coordinates {
+ (0,.68643)(.1,.65729)(.2,.63387)(.3,.61561)(.4,.60230)
+ (.5,.59408)(.6,.59160)(.7,.59633)(.8,.61178)(.9,.64834)(1,.78285)};
+\draw[ochre,thick,dashed,mark=square*,mark size=1.2pt] plot coordinates {
+ (0,.68643)(.1,.67574)(.2,.66849)(.3,.66449)(.4,.66369)
+ (.5,.66616)(.6,.67212)(.7,.68195)(.8,.69627)(.9,.71609)(1,.74300)};
+\node[ochre] at (.4,.69){One word};
+\node[teal] at (.52,.625){Two words};
+\node at (.5,.53){Guide share $m$, with $c=0$};
+\end{tikzpicture}
+\caption{A slice of the exact calculation. At the pure guide end, the two-word model pays for confident errors in the first and last contexts. Only every second grid point is shown.}
+\label{mr:curve}
+\end{figure}
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Selection rule & $(p,c,m)$ & Two-word loss & Regret\\
+\midrule
+Exact, one word & $(.50,.50,.00)$ & .64950 & .05791\\
+Quadratic, two words & $(.50,.10,.40)$ & .59972 & .00812\\
+Exact, two words & $(.40,.00,.60)$ & .59160 & .00000\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The quadratic fit predicts 0.58824 for its winner. This is below the true minimum on the grid, even though all six observations used in the fit are exact. Figure~\ref{mr:curve} helps explain why. As the guide share approaches one, one of the terms in the loss contains $-0.10\log q_1$ with $q_1$ approaching 0.01. A quadratic passing through that endpoint and the midpoint has to distribute the resulting curvature over the entire interval. You can test this explanation by repeating the fit on a smaller triangle around the proposed winner, including new interior measurements.
+
+\subsection{Coupled Pilot Draws and Proxy Horizon Mismatch}
+
+Now draw $n$ labels per context for each mixture. For a given source and context use the same random sequence for every mixture, taking as many labels from the beginning of the sequence as the mixture requires. For instance, with $n=100$ and $m=0.40$ we use the first 40 guide labels per context. With $m=0.60$ we reuse those 40 and take the next 20. This coupling makes small changes in the mixture easier to compare.
+
+A count of zero would give an infinite loss on an outcome that can occur at evaluation. I add half a count to each answer before computing the probabilities. To keep exactly the same input estimates for the two predictors, the short model averages the smoothed probabilities. It thus uses a total of one added count per answer in the pooled row.
+
+\lstinputlisting[language=Python,firstline=34,caption={Common Random Draws and the Cost of Selection}]{code/mixturelab.py}
+
+The program repeats the selection 200 times at each sample size. In each repetition I score the selected mixture by retraining the two-word model with population frequencies. A poor estimate of a probability therefore matters only to the extent that it changes the selected recipe. The following entries are mean regrets over the 200 repetitions.
+
+\begin{center}
+\begin{tabular}{rrr}
+\toprule
+$n$ per context & One-word selector & Two-word selector\\
+\midrule
+100 & 0.04895 & 0.00504\\
+1,000 & 0.05536 & 0.00080\\
+10,000 & 0.05783 & 0.00013\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Giving the one-word selector more data makes its decision worse in this example. At small $n$ it sometimes selects a mixture containing guides by accident. More precise estimates remove that accident. The two-word selector benefits from the additional observations.
+
+For a transformer experiment I would preserve the distance from the relevant caption to the answer in at least one pilot. A reduction of the context length that removes this relation can invalidate the choice of data even when it improves the precision of every measured loss. First make a version of the validation page with the edition masked and keep the destination intact. Test whether the small model's answer probability changes. If it cannot use the edition, add a pilot that can, before using the losses to set the budget for guides. A larger parameter count alone does not restore an input that the loader discarded.
+
+\subsection{Continuous Likelihood Metrics Above the Exact-Match Floor}
+
+Magnusson and colleagues trained 1,050 models for DataDecide~\cite{mrdecide}, crossing 25 data recipes with 14 scales and three seeds. Section 3.3 and Figures 4 to 6 examine how the metric on the small model affects predictions about which recipe will win on a larger model. Among the measures they test are likelihoods of answer strings normalised by length, which provide smooth ranking signal when small proxies sit at zero exact-match accuracy.
+
+For example, if both models get the last digit of every long identifier wrong, exact match gives them the same score. One may already put most of the probability on the correct prefix. Save the sum of the log probabilities of the digits and the number of characters, together with the exact match. Check whether the gain is confined to a common route prefix. A rule that rewards learning this prefix can select the wrong mixture for distinguishing revisions with the same prefix.
+
+To see how the ranking can change, let the identifier consist of a route prefix followed by a revision digit. Suppose the probability assigned to the entire correct prefix is 0.9 under one model and 0.3 under the other. Given that prefix the models assign the correct digit probabilities 0.1 and 0.2. Their probabilities for the whole identifier are $0.9(0.1)=0.09$ and $0.3(0.2)=0.06$. Scoring the whole identifier favours the first model. If the passenger supplies the prefix from her ticket and asks only for the revision, the second model gives the correct answer twice as much probability.
+
+You can do the comparison with the predictions you have already saved. For each identifier separate the sum of the losses before the last digit from the loss at the last digit. The latter is conditional on the true prefix when you used teacher forcing. If you generated the prefix, go back and score the last digit with the supplied prefix before making the comparison. Otherwise the models may be answering questions about different routes.
+
+For a further check I would train the intermediate model on the predicted winner and the incumbent. I would also retain a recipe that does poorly on the prefix but well on the revision. The ordering of these runs will tell us which of the measurements on the small model deserves a test at the next scale.
+
+\section{Importance Weighting, Gradient Variance and Pilot Ledgers}\label{mr:sampling}
+
+At the mixture selected for training, your loader reports ten per cent of valid targets from guides, and you want those targets to contribute twice as much to the parameter update either by resampling or by loss reweighting. Always inspect the batch normalisation denominator first: multiplying a single-draw loss by $w$ and dividing by the batch's realised weight sum $w$ cancels $w/w=1$ identically.
+
+\subsection{Unbiased Importance-Weighted Gradients Versus Self-Normalised Ratios}
+
+Let $q_i>0$ be the probability of sampling a target from source $i$, and let $a_i$ be the fraction of the objective you want that source to receive, with $\sum_i a_i=1$. Write $g$ for the gradient of one target loss, $\mu_i$ for its conditional expectation given $i$, and $G=\sum_i a_i\mu_i$. At fixed parameters, sampling $i$ from $q$ and multiplying $g$ by $a_i/q_i$ gives an unbiased estimate of $G$. Indeed,
+\[
+ \mathbb E\left[\frac{a_i}{q_i}g\right]
+ =\sum_i q_i\frac{a_i}{q_i}\mu_i=G.
+\]
+For a batch of independent draws, divide the sum of these products by the number of draws. If instead you divide by the realized sum of the weights, you get a ratio of two dependent random variables. At batch size one the weight cancels exactly. The resulting expectation is then $\sum_iq_i\mu_i$, whatever $a$ you requested.
+
+If each update contains a fixed positive count $n_i$ from every required source, use $\sum_i a_i\bar g_i$, where $\bar g_i$ is the sample mean for source $i$. In this design each source gets precisely its desired coefficient, even if $n_i$ differs from update to update, provided the conditional sample means remain unbiased given the counts. Sampling long documents until a token limit is exceeded can violate that condition. A batch with one document may tell you it was a long document. Specify the sampling unit when interpreting the conditional means.
+
+Suppose you double the weights of the ten per cent guide targets and leave the others at one. Normalising by the sum of weights gives the guides a fraction $0.20/1.10=0.1818$ of the total. To obtain a fraction $a$ from a realized share $q$ with a multiplier $b$, solve
+\[
+ a=\frac{bq}{1-q+bq},\qquad b=\frac{a(1-q)}{q(1-a)}.
+\]
+At $a=0.20$, $q=0.10$ we need $b=2.25$. This calculation concerns coefficients in the objective. Opposing gradients can cancel, and an adaptive optimiser also uses gradients from preceding batches.
+
+Li and colleagues~\cite{mrweight}, Appendix D, give a useful comparison at 1.635 billion parameters. In their nominal 30 billion token run the sampled ratio of knowledge to mathematics was seven to one. Table 4 gives a mean mathematics share of 9.93 percent among valid targets after masking. In Table 7 the Muon runs at that exposure give GSM8K scores of 27.67 with direct mixing and 38.59 with a relative weight of two for mathematics. The corresponding MMLU scores are 31.40 and 32.27. The result warrants a reweighting control in a schedule experiment. It does not identify the best multiplier for a corpus of route notices. In particular, applying the displayed nonlinear transformation to a mean share need not give the mean of the transformed shares.
+
+\subsection{Minimum-Variance Sampling Under Epoch Constraints}
+
+For the unbiased estimator based on independent draws, let $s_i=\mathbb E[\|g\|_2^2\mid i]$. The sum of the component variances of the weighted gradient equals the expectation of its squared norm minus the squared norm of its mean. For a batch of $B$ independent draws this gives
+\[
+ \frac1B\left(\sum_i\frac{a_i^2s_i}{q_i}-\|G\|_2^2\right).
+\]
+The second term stays fixed when we vary the sampler alone. For positive $a_i$ and $s_i$, apply the Cauchy-Schwarz inequality to the vectors with components $a_i\sqrt{s_i/q_i}$ and $\sqrt{q_i}$. Since $\sum_iq_i=1$,
+\[
+ \left(\sum_i a_i\sqrt{s_i}\right)^2
+ \leq\sum_i a_i^2s_i/q_i.
+\]
+Equality holds at $q_i=a_i\sqrt{s_i}/\sum_j a_j\sqrt{s_j}$. Thus, even if we have fixed the objective weights, it may pay to sample a source with a large second moment more frequently and lower the weight per observation.
+
+For two sources with objective shares $(0.9,0.1)$ and second moments $(1,81)$, this rule gives equal sampling probabilities. The term inside the sum falls from $0.9+8.1=9$ at proportional sampling to $3.24$. Over 600 billion draws, the second source would then receive 300 billion presentations. If it consists of the ten billion guide positions of Chapter~\ref{d:mix}, we would have traded a reduction in variance at a fixed model for thirty passes over the guides. The nine-pass limit in Figure~\ref{mr:region} would rule out the change. With only these two sources and this limit, the best feasible probability for guides under the same variance calculation is 0.15. The objective is convex in that probability and decreases up to 0.5.
+
+The calculation treats positions as independent and assumes equal cost per draw. For sequences sharing a header, estimate the variability of the sum over whole sequences. For a multimodal batch, measure the time to process a page, including the visual positions for which there is no direct target. The quantity I would compare in a short trial is the variability of the resulting update at a fixed elapsed time. Report the number of distinct families that supplied it. If gradient clipping is frequent, record the unclipped norm by source and the fraction of the proposed steps that would have been clipped. The mean of clipped gradients need not point along the unclipped mean.
+
+\subsection{Multi-Scale Pilot Compute Ledgers}
+
+Consider a proposal to use 600 billion targets on decoder E of Table~\ref{counts} (Chapter~\ref{scaling}). Assume full causal sequences of 4096 positions, one charged target per position, and no padding. The operation counts below use equation~\eqref{ops}, which includes the products between positions. Pilot A has about 350 million parameters, C has 1.22 billion, and E has 7.25 billion. I use the same tokeniser throughout. These are illustrative costs for a separate research budget.
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Decoder & Runs & Targets per run & Total operations\\
+\midrule
+A & $12\times2$ & 6 billion & $3.896\times10^{20}$\\
+C & $3\times2$ & 60 billion & $3.062\times10^{21}$\\
+E & 1 & 600 billion & $2.803\times10^{22}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Both pilot stages together cost about 12.3 percent of the full run in counted operations. The intermediate stage consumes nearly eight times the work of the first stage. I would decide which observation at the intermediate scale could change the recipe before committing that allocation. The estimates omit the cost of generating data, experiments on learning rates and scoring the checkpoints. To convert the estimates to money, time each size on its proposed device group. Smaller matrix products may run at a different fraction of peak throughput.
+
+For A use the eight boundary points of Figure~\ref{mr:region}, the incumbent $(p,c,m)=(0.70,0.20,0.10)$ and three further interior points with $(c,m)$ equal to $(0.15,0.05)$, $(0.20,0.125)$ and $(0.30,0.05)$. Reserve those last three to test the prospective fit. Check the size of the prediction errors against the proposed gain. Two seeds permit a first check on variation and a difference between paired observations. They give a poor estimate of the tails of that variation.
+
+For C repeat the incumbent, the constrained optimum of the fitted response and the strongest measured rival under a second criterion such as loss on corrected editions. If the two proposed recipes coincide, try the feasible neighbour whose predicted difference from the winner has the greatest uncertainty. Scale down the available training inventories in the same proportion as the token budgets to preserve average exposure. At C we now have a billion guide positions available and can use at most nine billion of the sixty billion targets for guides.
+
+\begin{lstlisting}[caption={A Comparison Before Committing the Large Run}]
+assign whole families to training, development and final test
+for each paired seed:
+    draw a scaled inventory for each source
+    use the same source permutations for the candidate runs
+    save actual valid counts and realized family exposures
+    evaluate on the same development documents
+fit losses for each evaluation domain on the design points
+check prediction errors on the reserved mixtures
+select feasible rivals and repeat at the intermediate size
+compare each rival with the incumbent within each seed
+\end{lstlisting}
+
+For a concrete rule, suppose the project can tolerate an increase of at most 0.01 nats on general prose and requires a reduction of at least 0.03 nats on corrections. If the two intermediate differences for prose are $+0.003$ and $+0.014$, their mean meets the requirement. One run does not. I would schedule further paired comparisons if they are affordable. A single additional pair at C costs about $1.02\times10^{21}$ operations, or 3.6 percent of the full run. If the extra work has to come out of E, it costs about 21.9 billion targets. At that point the proposed recipe has to compete with training the incumbent longer.
+
+\subsection{Domain Trade-Offs Across Full-Scale Transfers}
+
+In the December 2026 MARINER preprint, Table 2 of Xu and colleagues~\cite{dmariner} compares selected mixtures as the training budget increases from $3\times10^{18}$ to $10^{21}$ operations. For their OlmoBaseEval Easy objective, proportional sampling and their proposed mixture reach 0.673 and 0.589 mean bits per byte at the top of the range. The corresponding mean accuracies are 30.1 and 36.4 percent. Section 5.2 reports lower bits per byte on 38 of 51 components, with accuracy improving on 36 of those 38. A project whose acceptance test covers one of the remaining components needs the component results.
+
+The Olmo 3 report~\cite{olmo}, Section 3.5.4 and Table 7, gives an example of that choice during mid-training. In exploratory 100 billion token continuations, the mixture emphasizing mathematics, code and thinking scored 60.8 on their mathematics grouping and 65.9 on generative question answering. Their final mixture in that comparison scored 57.3 and 73.1. These were development comparisons on earlier checkpoints. Training an initially random network on the same corpus would ask a different question. In a continuation I would rerun the winning comparison from the checkpoint that will supply the final initialisation, especially if the intervening pretraining already added some of the proposed material.
+
+
+\section{Controlled Experiments on Synthetic and Rewritten Corpora}\label{mr:synthetic}
+
+A route notice prints an effective date in its page header and lists old and new bus numbers in a table overleaf. When a neural rewriter converts rows into question-answer pairs, a model trained on those pairs may answer similarly phrased questions fluently while failing to read an untouched route table; retain cell-level provenance links so counterfactual date edits test genuine table comprehension.
+
+\subsection{Synthetic Rewriting Against Natural Web Baselines}
+
+The BeyondWeb report~\cite{mrbeyond}, Table 1, compares several synthetic corpora with a RedPajama baseline. At the eight billion parameter scale and 180 billion training tokens, the reported average across their tasks and zero-shot and five-shot evaluations is 56.6 for RedPajama, 61.1 with Nemotron-Synth and 63.7 with BeyondWeb. In the synthetic comparisons, 60 percent of the tokens come from RedPajama and 40 percent from the synthetic source. The generators and the texts they transformed differ across sources. A difference between two such mixtures is the effect of replacing the entire source under that recipe. It cannot tell you what would happen if you changed only the wording of the prompt to a fixed generator.
+
+Roberts and colleagues~\cite{mrrewrite}, Section 3.2.1 and Figure 3, study the fraction of rewritten material. They used a fit at smaller budgets to choose a rewrite fraction near 0.32 for the Paloma evaluation. Of four fractions tested at the $10^{22}$ scale, $0$, $0.32$, $0.50$ and $1$, that choice gave the lowest measured average bits per byte. Table 1 gives 1.061 for natural text alone and 0.983 at the selected fraction. On C4 English the corresponding figures are 0.827 and 0.828. They distinguish the cost of running an existing rewriter from the separate case where they train one from a limited seed corpus. A laboratory with only a collection of guides should first ask which of those resources it has.
+
+Keep a table of the changes. Each row gives the city, destination, dates of service, old bus number, new bus number and a reference to the original notice. Include the first day of service and exclude the end date. If the change takes effect on 1 June, a passenger travelling on 1 June needs the new bus. Use the same convention for the reference answers and the generator.
+
+\subsection{Programmatic Grounding and Filtering Bias}
+
+Suppose bus 36 used to go to the park. From 1 June through 31 August the notice directs passengers to bus 38. From 1 September it directs them to bus 41. The answer to the question about 15 August is 38. A verifier that checks only whether all the numbers occur in the notice will accept 41. Even the date and the old bus number together may be insufficient. Suppose bus 36 used to stop at the lake on its way to the park and the new service splits the route. Which of the two stops did the passenger want?
+
+Where possible, select the facts and the fields of the query by program and ask the language model to word the question. Check the question independently of the answer. A passenger who buys a ticket on 31 August for a journey on 1 September will have to take bus 41 to the park. A rewriter that substitutes the date of purchase for the date of travel changes the answer.
+
+\begin{lstlisting}[caption={Checking a Question About a Change of Route}]
+split cities before making any derived examples
+for each eligible table in the training partition:
+    extract dated rows with source coordinates
+    flag overlapping intervals with incompatible services
+    choose a city, destination, old bus number and date of travel
+    find every row matching the key and containing the date
+    if exactly one row applies:
+        save the new bus number as the reference answer
+        ask for a rendering of the query
+        check the rendered fields against the chosen key
+        require the reference answer and its supporting row
+    else:
+        set aside the case for an ambiguity review
+sample accepted and rejected examples by source and reason
+\end{lstlisting}
+
+The reference table can itself be wrong. If the extractor confuses 38 with 33, the generator and the checker can agree on 33. Sample the original images and ask a reader to reconstruct the answer without seeing the generated one. Include examples in which the answer does not exist, for instance a route introduced after the requested date. Otherwise every training question teaches the model that there must be a bus to take.
+
+Suppose generation attempts for older guides pass at 40 percent and those for recent guides at 90 percent. With equal attempted counts the older material forms $0.4/(0.4+0.9)$, or 30.8 percent, of accepted questions. To obtain equal accepted counts you would need $0.9/0.4=2.25$ attempts on older material for each attempt on recent material, assuming stable rates. Repeated attempts on the same source facts can preferentially select easy rows. Count distinct facts and accepted wordings per fact. To control a token fraction, include the conditional mean length of accepted questions in this calculation.
+
+\subsection{Disentangling Header Locality from Stylistic Rewriting}
+
+Fix the target budget allotted to this source and hold the rest of the mixture constant. In the first run train on original tables and their headings. In the second repeat a template for each row, making the identifier, date and outcome local to each other. In the third use the model's rendering of the same row queries. For the fourth use the original tables with an additional copy of the relevant heading beside each row. This last condition tests whether the main benefit comes from keeping the date in the context window.
+
+Lengths differ. I would first compare all four at the same number of training positions and keep a record of which facts were consumed. Then compare the template and generated conditions on the intersection of verified facts, with one rendering per fact. In this second experiment charge the additional positions required by the longer rendering. If the difference disappears, the number or composition of facts reaching the model can explain a result that initially looked like a benefit of one style.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Stealth,
+ block/.style={draw=teal,fill=teal!5,rounded corners,align=center,
+ minimum height=.75cm,text width=3.6cm}]
+\node[block] (raw) at (0,0){Unseen table};
+\node[block] (edited) at (6,0){Table with revised date};
+\node[block] (q) at (0,-1.7){Query on 15 August};
+\node[block] (q2) at (6,-1.7){Same query};
+\node[block] (res) at (0,-3.4){Answer 38};
+\node[block] (res2) at (6,-3.4){Answer 41};
+\draw[->] (raw)--(q);
+\draw[->] (q)--(res);
+\draw[->] (edited)--(q2);
+\draw[->] (q2)--(res2);
+\draw[->,ochre] (raw)--node[above]{Edit} (edited);
+\end{tikzpicture}
+\caption{Counterfactual Service-Date Shift on Held-Out Route Tables. Shifting the service boundary from 1 September to 1 August alters the valid bus on 15 August while leaving 15 July at bus 38.}
+\label{mr:edits}
+\end{figure}
+
+On unseen families measure the answer given a table, the answer given a paragraph describing the same rule, and the change under an edit to the table in Figure~\ref{mr:edits}. For dates on which the answer should change, require both the original and edited answers to be correct. For dates on which it should remain fixed, report correctness on both versions separately from agreement. A constant guess can agree on every unchanged date. To check for a shortcut, hide the date in the heading. In a balanced test constructed so that two services are equally plausible given the remaining information, performance well above half warrants an inspection of the remaining fields.
+
+\subsection{Device-Hour Economics of Accepted Synthetic Targets}
+
+Let $c$ be the device seconds spent per attempted example, including input processing, generation and checking. Let $u$ be the probability of acceptance and $t$ the mean number of usable targets conditional on acceptance. For a large independent collection of attempts, the total cost divided by the accepted target count approaches $c/(ut)$, with $c$ interpreted as the mean cost per attempt. This follows by dividing both totals by the number of attempts. It remains valid when long outputs cost more and are more likely to fail, provided those failed outputs enter the measured mean cost.
+
+Suppose each attempt costs 0.18 device seconds, three quarters pass and each accepted example gives 120 targets. One million attempts produce about 90 million usable targets at a cost of 50 device hours. A billion targets at the same yield cost about 556 device hours. If a training device at the same price processes 4,000 positions per second, training on a billion full-loss positions costs about 69.4 device hours. Generation costs eight times as much as that training. At a fixed device budget you could instead train on nine billion already available positions, provided their acquisition and processing costs have already been paid.
+
+The comparison changes if you have eight independent training jobs that can use the same accepted examples. Charging each job an eighth of the generation cost makes the combined cost per job comparable to training on two billion existing positions. Reusing the corpus eight times in one job would yield the same accounting per presentation while changing repetition within the model. Run the epoch-scaled pilot check of Section~\ref{d:curricula} before relying on that saving.
+
+For a decision about the guides, first check whether the additional heading in the fourth run recovers the gain on the edited dates. If it does, the extraction program can put the relevant date next to each row without a generator. If the generated condition still wins on unseen tables, compare it with the longer natural run that the same device budget buys. Record the final decision in terms of verified training targets, the number of distinct dated facts and the error on each side of a revision boundary. Those quantities let you reconsider the decision when a new edition arrives.

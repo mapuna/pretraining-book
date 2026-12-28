@@ -1,0 +1,149 @@
+\section{Extraction Provenance and Immutable Shards}\label{d:prepare}
+
+The FineWeb record you selected in Chapter~\ref{d:catalog} already contains extracted text. Suppose its first sentence reads \emph{Take bus 38 instead of bus 36}, whereas the raw crawl response contained a crossed-out 36 beside a 38 in an adjacent cell. Plain text alone cannot tell you whether the publisher wrote the sentence or the extractor inferred it; auditing that step requires linking every training shard back to raw responses.
+
+\subsection{Choosing Between Raw Archives and Pre-Extracted Text}
+
+A Common Crawl WARC file contains archived records, including responses. The corresponding WET distribution supplies extracted plain text. WAT records supply metadata. If the experiment concerns reading order, sample responses from the WARC and run both extractors on the same responses. Starting from WET fixes many of the decisions under study. If the experiment concerns the effect of filtering extracted pages, the stored text gives you a convenient common input \cite{crawlformat,dfw}.
+
+Take a sample from several file ranges. Keep a record of the responses you failed to decode. I first check the response type and status, then reconcile the encoding declarations with the bytes. Save the decoding rule and the count of replacement characters. A page of question marks passes many length tests. If both versions of the extractor pass a sample in English, repeat the comparison on combining signs, decimal separators and right-to-left text.
+
+On HTML I keep the order of the content nodes, remove scripts and style rules, and mark block boundaries before flattening. Removing all tags first can join adjacent cells to turn 36 and 38 into 3638. For a table I emit the row and column headers with the value, or keep a structured table to be serialised later. A repeated navigation block is a candidate for removal. If every timetable carries the words \emph{Sundays only}, dropping every repetition after the first changes the days on which a passenger might try to catch a bus. Estimate the distinction with samples from the affected templates.
+
+For a PDF I save the page number and bounding box before deciding whether to use the embedded text. Compare the text with the rendered page on a sample of numerals and equations. If the embedded text omits the minus sign in $-2$, run optical character recognition on the crop and retain both hypotheses with their provenance. Reading the left column to its end before the right one is often sensible for prose. It would make two columns of a route table unusable. Evaluate these two page types separately. A page whose text fails inspection may still make an excellent supervised example once a reader supplies the transcription.
+
+\subsection{Reprocessable Source Records}
+
+Suppose you run different optical character recognition programs on the same rectangle of a page. When the transcriptions disagree, I want to retrieve the page, locate the rectangle and find the program that produced each reading. The \emph{source identifier} selects the acquired page. The \emph{example identifier} selects the rectangle, the view of the page and the version of the program. The transcriptions have different example identifiers and a common source.
+
+A second scan of the page would have a new source identifier. I would still like both scans and all their transcriptions to stay together when I set aside examples for validation. I give them a common \emph{family identifier} for this purpose. Giving each transcription an independent probability of entering validation can put the answer to a test question in training.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,>=Latex,
+cell/.style={draw=ink,align=center,rounded corners=2pt,minimum width=29mm,minimum height=10mm}]
+\node[cell,fill=teal!8] (src) at (0,0){Edition 4\\page 19};
+\node[cell] (txt) at (4,1){Text layer\\36 38};
+\node[cell] (img) at (4,-1){Rendered crop\\row 7};
+\node[cell] (ocr) at (8,-1){OCR and\\coordinates};
+\node[cell,fill=ochre!9] (row) at (8,1){Verified change\\$36\to38$};
+\draw[->] (src)--(txt);\draw[->] (src)--(img);
+\draw[->] (img)--(ocr);\draw[->] (txt)--(row);\draw[->] (ocr)--(row);
+\draw[dotted,thick,teal] (-1.8,-1.85) rectangle (9.8,1.85);
+\node[below,teal] at (4,-1.85){One family for assignment to a split};
+\end{tikzpicture}
+\caption{Two derivations of a training example. The correct change order requires evidence from the row headings. Store the check that established it.}
+\end{figure}
+
+I retain the original content in the permitted store alongside a normalised matching view and an untouched training view: the matching view folds case, normalises whitespace and strips running headers, whereas the training view preserves code indentation and identifier casing.
+
+\subsection{Corpus Build Pass Ordering and Immutable Binary Shards}
+
+The following build sequence enforces decontamination against a frozen evaluation bank before fitting filters or writing token shards:
+
+\begin{lstlisting}[caption={End-to-End Corpus Build Pipeline with Frozen Evaluation Exclusions}]
+freeze source manifests and evaluation identifiers
+for each acquired object:
+    check version, integrity and permitted uses
+    extract typed spans with source coordinates
+    save extraction status even on failure
+    compute matching view and training view separately
+    emit quality features, parent edges and candidate matches
+resolve duplicate and edition families across sources
+mark families reserved for evaluation or independently held out
+for each family assigned to training:
+    apply the reviewed selection rule to each candidate
+    store retained views, weights and reasons for exclusion
+    tokenise retained views with a frozen model and policy
+    write token spans, media references and target counts
+verify shard counts, then publish the completed manifest
+\end{lstlisting}
+
+Fit any learnt quality selector on its own training partition and freeze the tokeniser across filter ablations so vocabulary length changes do not confound document-length filters.
+
+To serve random-access reads without scanning preceding documents, pack tokenised documents contiguously into immutable binary \emph{shards} paired with an array of cumulative starting offsets ($[0,2,4,19]$ for lengths $2,2,15$, so record~2 spans elements $4$ through $19$, or bytes $16$ through $76$ under 32-bit unsigned integers). Check maximum token ID width before choosing \texttt{uint16} ($2^{16}=65{,}536$ values, exceeded as soon as a 65,536-word table adds a single pad ID.) versus \texttt{uint32} ($4$~TB per trillion tokens, plus $8$~GB of \texttt{uint64} offsets per billion documents). Notice how concurrent worker threads interact with the operating system: if two threads share one open file descriptor and issue stateful \texttt{lseek()} plus \texttt{read()} calls, they race on the kernel's file offset; instead, use position-independent \texttt{pread()} or map the immutable file into read-only virtual memory pages via \texttt{mmap} (\texttt{np.memmap(..., mode="r")}), which carries no shared cursor at all.
+
+\section{Record Auditing, Truncation Targets and Batch Assembly}\label{d:feed}
+
+Run \texttt{python3 code/pipeline.py} from the book directory to trace \texttt{code/examples.jsonl} end to end.
+
+\subsection{Streaming Parquet Columns and Family Decontamination}
+
+Passing \texttt{--parquet data/part.parquet} invokes \texttt{fineweb}, which requests only four Parquet columns and halts after \texttt{limit} rows:
+
+\lstinputlisting[language=Python,firstline=15,lastline=23,caption={Column-Selective Streaming Reader for FineWeb Parquet Shards}]{code/pipeline.py}
+
+Before admitting any training row, \texttt{prepare} collects all exact strings belonging to held-out family \texttt{V} so file arrival order never leaks \texttt{F1} (which duplicates \texttt{V1}'s text) into training:
+
+\lstinputlisting[language=Python,firstline=25,lastline=50,caption={Split-First Decontamination and Within-Split Deduplication}]{code/pipeline.py}
+
+\subsection{Window Cuts, Causal Masks and Device-Agnostic Forward Passes}
+
+With raw UTF-8 byte IDs $0\ldots 255$ and control IDs $256\ldots 259$ (\texttt{BOS}, \texttt{EOS}, \texttt{PAD}, \texttt{IMAGE}) packed into width-8 rows, 15-byte Hindi record \texttt{C1} spans three chunks starting at byte offsets $0,7,14$, emitting \texttt{EOS} only on the final chunk:
+
+\lstinputlisting[language=Python,firstline=52,lastline=75,caption={Fixed-Width Chunking with Terminal End-of-Document Targets}]{code/pipeline.py}
+
+Right-padded batches align cleanly with upper-triangular causal masking. Printing \texttt{Decoder} and \texttt{train\_step} in full below shows two implementation details worth checking in every custom PyTorch model: positional index tensors (\texttt{torch.arange}) and boolean causal masks (\texttt{torch.ones}) pass \texttt{device=x.device} explicitly so moving the module onto CUDA or ROCm never triggers a CPU-GPU tensor mismatch, and loss normalisation divides the summed cross-entropy strictly by the $n=26$ non-ignored target tokens rather than all $6\times 8=48$ padded slots:
+
+\lstinputlisting[language=Python,firstline=77,lastline=105,caption={Device-Agnostic Multimodal Toy Decoder and Exact-Target Loss Step}]{code/pipeline.py}
+
+\subsection{Restartable Shard Readers and Production Dataloader Traps}\label{d:shards}
+
+Run \texttt{python3 code/shards.py} to build an immutable binary shard (\texttt{88} bytes of \texttt{<u4} tokens plus \texttt{40} bytes of \texttt{<u8} offsets), verify corruption detection on a 1-byte append, and replay an interrupted epoch across two reader threads:
+
+\lstinputlisting[language=Python,firstline=12,lastline=26,caption={Staging and Atomically Publishing an Indexed Binary Token Shard}]{code/shards.py}
+
+\lstinputlisting[language=Python,firstline=39,lastline=71,caption={Memory-Mapped Shard Dataset and Deterministic Per-Replica Permutation}]{code/shards.py}
+
+Look carefully at the order of operations in \texttt{indices(n, seed, rank, replicas, committed)}: \texttt{order[rank::replicas]} first assigns strided elements of the global random permutation to replica \texttt{rank} (whilst all tensor-parallel ranks inside one data replica receive identical \texttt{rank} so they multiply complementary weight shards against the same tokens.), and \texttt{[committed:]} then skips the \texttt{committed} items \emph{already consumed by that replica} (equivalently $R\cdot\text{committed}$ items globally across $R$ data replicas). Notice also that \texttt{read\_pair} instantiates its own read-only \texttt{Shard} handle (and lazy \texttt{np.memmap}) per worker call so threads never contend on mutable Python state.
+
+Scaling this toy shard reader from a 32,000-step ablation to a 3.2-million-step frontier run exposes two dataloader failure modes documented in production post-mortems~\cite{smolplay}:
+\begin{enumerate}
+\item \textbf{Step-Index Array RAM Exhaustion.} Pre-computing and holding a flat 64-bit global sample-index permutation in Python memory across $3.2\times 10^6$ steps and $2\times 10^6$ tokens per step consumes tens of gigabytes per process; duplicated across eight local ranks per node without OS shared-memory backing, dataloader startup silently exhausts host RAM and triggers out-of-memory kills that never appeared in 30,000-step pilots. Permute shard IDs at the outer level and shuffle chunks deterministically inside a bounded sliding buffer of memory-mapped shards (or store the index table once in \texttt{mmap}-backed shared memory).
+\item \textbf{Document-Level Versus Sequence-Level Shuffling Spikes.} Shuffling documents before concatenating and slicing fixed-length windows leaves dozens of consecutive windows coming from a single multi-megabyte file (such as an anomalous log table or minified archive). When those correlated windows land in the same microbatch, gradient variance jumps and triggers sharp training-loss spikes; adding a secondary deterministic shuffle over \emph{sliced fixed-length sequences} across a multi-shard buffer decorrelates every microbatch.
+\end{enumerate}
+
+\section{Spatial Crops, Audio Frames and Interleaved Media}\label{d:mediafeed}
+
+Program \texttt{code/media\_input.py} synthesises a $32\times 32$ RGB PNG with a bright red upper-right quadrant (\texttt{page[:16, 16:, 0] = 255}) alongside one second of a $400$~Hz sine wave at $16$~kHz so any transposed spatial axis or misread sample rate fails an immediate physical assertion.
+
+\subsection{Array Row-Column Indices Under Image Orientation Transforms}
+
+Always apply EXIF orientation before cropping page regions, transforming bounding-box annotations consistently. Keep array and Cartesian conventions distinct: in an image array $A$ of shape $(H,W,C)$ indexed by $(\text{row }r,\text{col }c)$ with $0\le r<H$ downward and $0\le c<W$ rightward, \texttt{page[:16, 16:]} selects top rows $0\le r<16$ and right columns $16\le c<32$ (the upper-right quadrant). Under a $90^\circ$ clockwise rotation producing an array $A'$ of shape $(W,H,C)$, pixel $(r,c)$ moves to row $r'=c$ and column $c'=H-1-r$ (which in horizontal-first Cartesian pixel coordinates $(x,y)=(c,r)$ reads $(x',y')=(H-1-y,x)$). Off-by-one slips between $H-r$ and $H-1-r$ shift crop boxes by a full pixel row on fine print.
+
+\lstinputlisting[language=Python,firstline=11,lastline=33,caption={Unfolding Non-Overlapping Image Patches and Windowed Audio Log-Power Spectra}]{code/media_input.py}
+
+With $N=16{,}000$ samples, window $w=400$ and hop $s=160$, $1+\lfloor(N-w)/s\rfloor=98$ unpadded Hann frames each yield $201$ real-FFT bins spaced $16{,}000/400=40$~Hz apart, placing the $400$~Hz tone cleanly in bin $10$.
+
+\subsection{Slicing Multimodal Prefixes and Preserving Interleaved Slots}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,x=1cm,y=1cm]
+\foreach \x/\w/\c/\v in {0/2/teal/4 patches,2.1/5/ink/98 sound frames,7.2/1/ochre/B,8.3/1/ochre/3,9.4/1/ochre/6}{
+\fill[\c!12] (\x,0) rectangle +(\w,.8);
+\node at (\x+.5*\w,.4){\v};}
+\foreach \x/\v in {7.7/3,8.8/6,9.9/E}{
+\draw[-Latex,ochre] (\x,-.05)--(\x,-.6) node[below]{\v};}
+\node at (3.55,-.7){Conditioning information};
+\end{tikzpicture}
+\caption{Multimodal Prefix Conditioning Over 102 Media Positions and Three Scored Text Targets}
+\end{figure}
+
+\lstinputlisting[language=Python,firstline=35,lastline=57,caption={Multimodal Prefix Conditioning and Text-Only Output Projection Slicing}]{code/media_input.py}
+
+Slicing \texttt{h[:, prefix.size(1):]} before the vocabulary linear layer avoids computing 102 unused $V$-way logit rows while propagating nonzero gradients into both media projections through causal self-attention. In interleaved web documents such as OBELICS~\cite{mobe}, iterate across aligned slot indices so text following the second image conditions on preceding text and images in true reading order, and mask dependent targets rather than substituting black placeholder rasters whenever an external image URL fails retrieval:
+
+\begin{lstlisting}[caption={Slot-Aligned Assembly of Interleaved Text and Image Documents}]
+check that texts and images have the same number of slots
+for slot in document order:
+    if the slot carries text:
+        append its tokens and the requested target flags
+    else if the slot carries a recoverable picture:
+        append its projected patches with target flags off
+    else:
+        consult the original slot metadata
+        mark missing media and exclude dependent answers
+for each requested text target at position j:
+    assign it to the logits at j-1 in the same example
+\end{lstlisting}
+
+For variable-frame-rate video clips starting at stream timestamp $s$, align captions $[a,b)$ to $[a-s,b-s)$ using exact container presentation timestamps rather than nominal FPS division, and partition train/validation splits by parent video before extracting clips so overlapping audio windows never leak spoken answers.

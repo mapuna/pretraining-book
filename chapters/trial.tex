@@ -1,0 +1,139 @@
+\section{A Paired Batch-Size Experiment on the Manuscript Source}\label{rd:trial}
+Open \texttt{start.tex} in \texttt{code/corpus-v1.zip}. Its first bytes spell a \LaTeX{} command. By the end of the first page you have seen enough commands to predict some of the punctuation that follows them. How well can a small decoder trained on this material predict a chapter that you set aside?
+
+I used this question to measure the effect of a change in batch size. At the smaller batch I made four updates on every 48 rows. At the larger batch I made three. I kept the examples in the same order within each pair of runs, computed a forecast with a quarter of the training left and saved the state from which you can repeat the last 48 rows.
+
+\subsection{The Byte Split and Digest}
+The alphabet consists of the 256 possible byte values. I read the source files as bytes, including their backslashes, comments and line endings. A row starting at offset $j$ uses bytes $j$ through $j+63$ to predict bytes $j+1$ through $j+64$. The next row starts at $j+64$. It uses the final target of the preceding row as its first input. No target offset occurs twice. I discard the incomplete tail of each file and start a new row at the beginning of the next file.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{lXr}\toprule
+Use & File stems in the archived corpus & Rows\\\midrule
+Training & \texttt{start}, \texttt{model}, \texttt{longlab}, \texttt{horizons}, \texttt{media}, \texttt{visualresearch}, \texttt{dynamics}, \texttt{cluster} & 3488\\
+Development & \texttt{forecast} & 321\\
+Test & \texttt{plan} & 167\\\bottomrule
+\end{tabularx}
+\end{center}
+I found no 65-byte row common to any pair of splits. This test misses a copied paragraph shifted by one byte. Common commands and terminology occur throughout the book. The experiment estimates performance on other files from this manuscript. To estimate performance on books by other authors, you would need a split by author and enough authors to measure the variation between them.
+
+Within each seed I shuffled the training rows once and used the first 2880 without replacement. One group contains 48 rows, or 3072 targets. Sixty groups give 184,320 targets in either run. The two batches contain 768 and 1024 targets. The number of updates is therefore 240 and 180 respectively.
+
+\lstinputlisting[language=Python,firstline=20,lastline=27,caption={A File Boundary in the Byte Corpus}]{code/trial.py}
+
+The program records a digest of the ordered file names and contents. The recorded digest begins with \texttt{e4da1f318678a8f8}. The complete value is in \texttt{code/evidence.py}. I kept the chapter files from version 1.0.0 in \texttt{code/corpus-v1.zip}. A paragraph added to the opening chapter would move the byte boundaries of the examples that follow it. The program reads the archived files so you can repeat the experiment after such an edit.
+
+\subsection{Model Architecture and Learning Curves}
+The network has two blocks of width 32 with four query heads, two key groups and a feedforward width of 64. Its output table is tied. Each block has $32(32+2\cdot16)+32^2=3072$ attention weights, $3\cdot32\cdot64=6144$ feedforward weights and 64 gains. Including the table and final normalisation gives
+\[
+ 256\cdot32+2(3072+6144+64)+32=26784
+\]
+parameters. The implementation uses the same \texttt{Block} as Chapter~\ref{eng:run}. The loss is the mean negative log probability in nats per target byte.
+
+For seeds 301 through 308 I initialised a fresh pair of models at identical weights. The permutation uses a separate generator with the model seed plus 1000. AdamW uses a constant rate of 0.003, moment coefficients 0.9 and 0.999, denominator offset $10^{-8}$ and decay 0.1. I clipped the gradient norm at one before each step. There is no dropout. Keeping the decay coefficient fixed produces different cumulative shrinkage because the number of steps differs. For an isolated comparison of moment estimates you should also match shrinkage as in Section~\ref{dy:transfer}.
+
+I chose a development threshold of 3.50 nats per byte and checked it after every three groups. Training continued after the first qualifying observation. The final comparison uses the separate test file at group 60 in both runs. This distinction matters. A first crossing compares the amount of training needed for a particular loss. A measurement at group 60 compares losses at equal exposure.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.168cm,y=2.1cm,font=\small\sffamily]
+\draw[->] (0,2.32)--(64,2.32);
+\node at (31,1.96) {Groups of 48 rows};
+\draw[->] (0,2.32)--(0,4.79);
+\foreach \y in {2.5,3.0,3.5,4.0,4.5}{
+ \draw[ink!17] (0,\y)--(60,\y);
+ \node[left] at (0,\y) {\y};}
+\foreach \x in {6,15,30,45,60}{\draw (\x,2.32)--++(0,-.035) node[below]{\x};}
+\node[rotate=90] at (-7.1,3.58) {Nats per byte};
+\draw[dashed,ink] (0,3.5)--(60,3.5) node[right]{3.50};
+\draw[very thick,forgePurple] plot[mark=*,mark size=1.65pt] coordinates
+{(3,4.151045)(6,3.471118)(9,3.336776)(15,3.236200)(30,2.958732)(45,2.640323)(60,2.485082)};
+\draw[very thick,forgeBlue] plot[mark=square*,mark size=1.65pt] coordinates
+{(3,4.436966)(6,3.704348)(9,3.409101)(15,3.286115)(30,3.100708)(45,2.813324)(60,2.593261)};
+\draw[forgePurple,thick] (26,4.33)--(31,4.33) node[right,text=ink]{12 rows};
+\draw[forgeBlue,thick] (26,4.06)--(31,4.06) node[right,text=ink]{16 rows};
+\end{tikzpicture}
+\caption{Mean development loss over eight seeds. The lines join selected evaluations. The first two observations on either side of the threshold bound the precision with which we can locate the crossing.}
+\end{figure}
+
+For every seed, the run with twelve rows per update first qualified at group 6. The losses at that evaluation ranged from 3.458 to 3.485. With sixteen rows the first qualifying evaluation was at group 9, with losses from 3.403 to 3.416. The smaller batch had by then read $6(3072)=18{,}432$ targets and made $6(48/12)=24$ updates. The larger had read $9(3072)=27{,}648$ targets and made $9(48/16)=27$ updates.
+
+The ratio $9/6$ is exact for the policy that checks only at these times. Even if a loss decreased monotonically between evaluations, a crossing just before group 6 and another just after it could give almost equal crossing times. With nonmonotone losses we could also have missed an earlier crossing. If a 3.21\% difference determines the reservation, this measurement grid is too coarse to resolve it. In addition, the rates in Chapter~\ref{rd:batch} apply to different machines and sequence lengths. I would measure rates again on the intended job.
+
+\subsection{Log-Linear Extrapolation of Final Loss}
+At group 45 we have used three quarters of the training rows. Let us try to predict the development loss we shall observe at the end. I use only the losses $y_j$ at groups $j=15,30,45$ for the fit. The proposed line is $y=a+bx$, where $x_j=\log j$. Taking a logarithm makes the horizontal distance from 15 to 30 the same as that from 30 to 60. We are assuming a fixed change of loss for a doubling of the amount of training in this neighbourhood.
+
+We want to minimise $S=\sum_j(y_j-a-bx_j)^2$. At a minimum the derivative with respect to $a$ is zero. Thus the residuals sum to zero, and $a=\bar y-b\bar x$, where the bars denote averages over the fitted points. Put this value back into $S$. The derivative with respect to $b$ vanishes when
+\[
+ \sum_j (x_j-\bar x)\{y_j-\bar y-b(x_j-\bar x)\}=0 .
+\]
+The terms involving $\bar y$ add up to zero. Moving the terms involving $b$ to the other side and dividing gives the slope. We can now evaluate the fitted line at $x=\log 60$.
+\[
+ b=\frac{\sum_j(x_j-\bar x)y_j}{\sum_j(x_j-\bar x)^2},
+ \qquad \widehat y_{60}=\bar y+b(\log60-\bar x).
+\]
+This is a local extrapolation. Extending a line with negative slope indefinitely would eventually predict negative cross entropy.
+
+\lstinputlisting[language=Python,firstline=58,lastline=64,caption={Log-Linear Loss Extrapolation from Intermediate Checkpoints}]{code/trial.py}
+\begin{center}\small
+\begin{tabular}{rrrrrr}\toprule
+Rows & Forecast & Observed & Mean error & Mean absolute error & Test\\\midrule
+12 & 2.5292 & 2.4851 & 0.0441 & 0.0575 & 2.4159\\
+16 & 2.7410 & 2.5933 & 0.1477 & 0.1477 & 2.5263\\\bottomrule
+\end{tabular}
+\end{center}
+Each error is the forecast minus the observed development loss for that seed. Both forecasts got the ordering right on average. They predicted a gap of 0.2118 nats per byte. The observed development gap was 0.1082. If you paid for an optimisation in proportion to its predicted saving in loss, the ordering alone would have given you little protection against overspending.
+
+A revised fit chosen after seeing group 60 has used that observation for model selection. To measure the revised fit's forecast error, reserve later groups or a new set of trajectories before examining them. A later group tests a different horizon. If the decision concerns a new initialisation at the same horizon, use new seeds.
+
+\subsection{Variation Across Paired Seeds}
+Let $d_s$ be the test loss at 16 rows minus the test loss at 12 rows for seed $s$. We can recover the differences from \texttt{code/trial.csv}.
+\begin{center}\small
+\begin{tabular}{rrrr|rrrr}\toprule
+Seed & 12 & 16 & $d_s$ & Seed & 12 & 16 & $d_s$\\\midrule
+301&2.4235&2.5349&.1114&305&2.4013&2.5028&.1016\\
+302&2.4406&2.5900&.1494&306&2.5045&2.6084&.1039\\
+303&2.3639&2.5348&.1709&307&2.3921&2.4661&.0740\\
+304&2.4175&2.4774&.0599&308&2.3843&2.4957&.1114\\\bottomrule
+\end{tabular}
+\end{center}
+The mean difference is 0.11032. If the eight pairs are independent draws from a common distribution of initialisations and permutations, the estimated standard error of the mean is
+\[
+ \sqrt{\frac{\sum_s(d_s-\bar d)^2}{8\cdot7}}=0.01281.
+\]
+Under a normal model for the paired differences the two-sided 95\% interval is $\bar d\pm2.365\cdot0.01281$, or $[0.0800,0.1406]$. Eight observations give little evidence about the shape of that distribution.
+
+For a separate question, suppose independent pairs have equal probabilities of either sign and zero probability of a tie. All eight signs agree. The probability under this hypothesis of either unanimous outcome is $2/2^8=0.0078125$. This calculation tests the sign probability. It gives no estimate of the magnitude. In both calculations the corpus is fixed. Treating the $167\cdot64$ test targets as independent replications of the training experiment would discard the variation that the eight runs measure.
+
+\subsection{Multiple Comparisons and Sequential Stopping Rules}\label{rd:looks}
+Suppose twenty proposed changes have no effect. With independent tests of size 0.05 the probability of at least one rejection is $1-0.95^{20}=0.6415$. Changing a tokeniser and changing a data mixture can affect the same examples, so independence is a poor default. For twenty tests fixed in advance, assigning each a size of $0.05/20$ bounds the probability of any false rejection by 0.05 by the union bound. This argument requires valid tests for the hypotheses as chosen. If you invented the twentieth hypothesis by studying the first nineteen sets of errors on the same examples, you have an additional selection problem \cite{rdhold}.
+
+\textbf{Anytime-Valid Stopping Intervals.}
+Freeze two checkpoints and define $X_i$ as the difference between their fractions of correct bus numbers on guide $i$. Draw independent guides from the intended population. Each guide gets equal weight. Then $-1\le X_i\le1$. Let $\mu=\mathbb E X_i$. At inspection $k$ use the first $n_k$ guides, with the increasing sequence of sample sizes specified in advance.
+
+For completeness, put $f(t)=\log\mathbb E e^{t(X_i-\mu)}$. Twice differentiating shows that $f''(t)$ is the variance of $X_i$ when the probabilities are reweighted by $e^{tX_i}$. Since $X_i^2\le1$, this variance is at most one. Also $f(0)=f'(0)=0$. Integrating twice gives $f(t)\le t^2/2$. Independence and Markov's inequality now give
+\[
+ \Pr(\bar X_n-\mu\ge r)\le \exp(-ntr+nt^2/2)
+\]
+for $t>0$. Take $t=r$ and repeat for $-X_i$. The two tails together have probability at most $2e^{-nr^2/2}$.
+
+Allocate $\alpha_k=\alpha/[k(k+1)]$ to inspection $k$. Since $1/[k(k+1)]=1/k-1/(k+1)$, the allocations sum to $\alpha$. Except on an event of probability at most $\alpha$, every interval
+\[
+ \bar X_{n_k}\ \pm\ r_k,\qquad
+ r_k=\sqrt{\frac{2}{n_k}\log\frac{2k(k+1)}{\alpha}}
+\]
+contains $\mu$. The observations at two inspections overlap. The union bound used here allows that overlap. Howard et al.~\cite{rdseq} give more precise methods for constructing intervals valid over time.
+
+At $\alpha=0.05$, with inspections at 1000 and 2000 guides, the radii are 0.0936 and 0.0740. Suppose the second mean is 0.08 and the smallest gain worth buying is 0.02. The lower limit is only 0.006. I would continue to the next planned inspection if the remaining budget permits. If the upper limit falls below 0.02 I would stop for insufficient benefit. At the last inspection an interval containing 0.02 leaves the decision unresolved.
+
+This calculation applies to a fixed pair and bounded scores. Raw log loss can be arbitrarily large. Clipping it at a chosen value would change the quantity being estimated. Changing a checkpoint in response to the new guides also changes the comparison. Set those guides aside as development data and obtain an independent confirmation sample for the revised pair.
+
+\subsection{Bit-Exact Replay of the Final Update Group}
+Run the following commands in the directory containing \texttt{book.tex}. Choose an unused directory for the saved files.
+\begin{lstlisting}
+python3 code/trial.py --save runs
+python3 code/evidence.py
+\end{lstlisting}
+The first command saves the permutation, cursor, model, optimiser, seed, batch size and corpus digest just before group 60 for every run. It restores a second model from the serialised state and repeats the last updates. I obtained entrywise equality of every parameter and every AdamW moment and step counter on the CPU. This comparison uses a fixed permutation and a deterministic forward pass. Dropout would require saving the generator state too.
+
+The second command checks the archived measurements. Compare the new \texttt{runs/trial.csv} with \texttt{code/trial.csv} before using the archived estimates. If the first difference occurs at group 3, inspect the initialisation, permutation and first update. A discrepancy confined to the last group after a restart calls for a comparison of the two cursors and moment arrays before the first resumed update.
+
+For the fixed recipe and equal target budget of this section I would keep 12 rows. To choose the batch for a larger reservation I would take the two continuations of Chapter~\ref{rd:batch}, tune each on development data and use equation~\eqref{rd:break} with the measured rates and the number of targets to the agreed loss.

@@ -1,0 +1,331 @@
+\chapter{Continued Pretraining, Base-Model Evaluation and Early Signal}\label{evaluation}
+
+Suppose a colleague hands you two checkpoints and reports that the second reduces validation loss by $0.01$ nats. Interpreting that figure requires knowing the document population sampled, the exact token-scoring mask, the denominator over which losses were summed, and whether fifteen earlier candidates were already discarded against the same validation split. Worse still, when adapting an existing checkpoint to a new language or modality, global validation averages routinely improve while rare visual or multilingual capabilities collapse. This chapter establishes controlled protocols for continued pretraining, rule-aware generalisation diagnostics, and low-variance early-signal evaluation suites across model scales.
+
+\section{Continued Pretraining, Vocabulary Expansion and Replay}\label{continue}
+
+Suppose your base model reads the English city guide reliably and you now acquire a Nepali edition whose route maps carry identical bus numbers. Pretraining again from random weights discards the visual and English representations you already paid for, whereas continuing directly on Nepali text exposes the checkpoint to catastrophic forgetting of capabilities absent from the new stream.
+
+\subsection{Optimiser State Restoration Versus Reinitialisation}
+
+Restarting after a hardware crash aims to reproduce the next trajectory step identically; continued pretraining deliberately shifts the data distribution. Before choosing a learning-rate schedule, decide how to treat the saved AdamW moments $(m_t, v_t)$ and step counter $t$. Retaining $v_t$ estimated on English prose suppresses updates along coordinates that previously carried large gradients while allowing coordinates untouched by English to jump; zeroing $(m_t, v_t)$ makes the initial steps sign-like until new second moments accumulate. If you reset $(m_t, v_t)$ to zero, you must reset the bias-correction step counter $t$ to zero at the same time.
+
+Check that requirement by hand on a coordinate experiencing a constant nonzero gradient $g$ right after the distribution shift. With $m_0 = 0$, $v_0 = 0$ and a fresh counter $t=1$, the first raw moments $(1-\beta_1)g$ and $(1-\beta_2)g^2$ divide by $(1-\beta_1^1)$ and $(1-\beta_2^1)$ to give bias-corrected moments $g$ and $g^2$, yielding the intended step magnitude $\eta$. If a bug resets $(m, v)$ to zero while leaving the pretraining step counter at $t = 500{,}000$, both bias-correction denominators $1-\beta_1^t$ and $1-\beta_2^t$ equal $1$, inflating the first step magnitude to
+\[
+ \eta\,\frac{1-\beta_1}{\sqrt{1-\beta_2}} \approx 3.16\,\eta
+\]
+at $(\beta_1,\beta_2)=(0.9, 0.999)$ and mimicking a violent domain-shift instability. Compare retained-state and reset-state continuations from identical weights on paired sample orders with a short linear warmup, logging layerwise relative weight updates $\|\Delta W\|_F/\|W\|_F$ alongside validation losses on both the old and new languages.
+
+When full-parameter updates prove too expensive or destructive, Low-Rank Adaptation (LoRA~\cite{lora}) freezes each pretrained $m\times n$ projection $W$ and trains a rank-$r$ update $W + sAB$ ($A\in\mathbb R^{m\times r}$, $B\in\mathbb R^{r\times n}$, scale $s$), reducing trainable matrix parameters to $r(m+n)$ ($1/128$ of $W$ at $m=n=4096, r=16$). Initialising $B=0$ and $A$ with small random entries preserves the exact pretrained function at step zero while giving nonzero backward derivatives $\partial L/\partial B = s A^\top G$ from the first batch (initialising both $A=0$ and $B=0$ creates a saddle point where neither factor ever moves). When auditing multi-stage adaptation studies such as Giri et al.~\cite{warn} on $12.14\text{B}$ Nepali tokens across $12\text{B}$ and $31\text{B}$ models, evaluate the untouched base checkpoint, the continued-pretraining checkpoint and the post-trained checkpoint separately on identical withheld editions so language acquisition is not confounded with instruction formatting.
+
+\subsection{Vocabulary Expansion and Partition-Function Shift}
+
+Adding a new subword token $z$ for a script that previously fragmented into three byte or character pieces reduces sequence length and expands effective context coverage, even when initialised reproducibly as the mean of those three old embeddings. Yet appending $K$ new rows to the readout projection immediately alters every probability assigned to existing strings before a single gradient update occurs: if $Z = \sum_{j=1}^{|V|} e^{z_j}$ denotes the original partition function at a fixed hidden state and the new vocabulary rows contribute $Z' = \sum_{j=|V|+1}^{|V|+K} e^{z_j}$, the negative log-likelihood on every unchanged old target increases immediately by
+\[
+ \Delta\ell = \log\left(1 + \frac{Z'}{Z}\right)
+\]
+(about $0.0488$ nats per token at $Z'/Z = 0.05$). Separate this zero-step partition-function tax from subsequent learning, compare corpora in bits per UTF-8 byte rather than nats per token whenever segmentation changes, and benchmark vocabulary expansion against simply extending the context window at equal wall-clock document throughput.
+
+\subsection{Replay Ratios, Reacquisition and Margin-Weakening Selection}
+
+Mixing a fraction $r\in(0,1)$ of original pretraining shards into a continued-pretraining budget of $D$ tokens leaves $(1-r)D$ tokens for the new domain~\cite{cont}. Always compare a replay run ($r=0.2$ at $10\text{B}$ total tokens) against a zero-replay baseline both at equal total compute ($10\text{B}$ new tokens) and at equal new-domain exposure ($8\text{B}$ new tokens). Writing $g_o$ and $g_n$ for the old-domain and new-domain population gradients at the current checkpoint, a small gradient descent step $-\eta\bigl(r g_o + (1-r) g_n\bigr)$ shifts old-domain loss to first order by
+\[
+ \Delta L_o \simeq -\eta\bigl(r\|g_o\|_2^2 + (1-r) g_o^\top g_n\bigr).
+\]
+Whenever gradients conflict ($g_o^\top g_n = -c < 0$), preventing first-order degradation on the old domain requires $r \ge c/(\|g_o\|_2^2 + c)$ (and near a converged old-domain basin where $\|g_o\|_2 \to 0$, second-order Hessian curvature $d^\top H_o d$ governs retention).
+
+Controlled multi-branch continual-learning experiments on looped transformers by TiGa~\cite{tigaloop} expose three operational lessons that sharpen replay design beyond uniform shard mixing:
+\begin{enumerate}
+\item \textbf{Reacquisition Speed Versus Exclusive Remediation Damage.} After mastering skill A and losing most raw A accuracy while practising skill B, re-learning A with a freshly reset optimiser ($m_0=v_0=0$, eliminating inherited momentum) required $75\%$ fewer updates than fresh initialisation and $63.5\%$ fewer than an equal-lifetime B-only control; yet continuing exclusive A remediation degraded raw B accuracy from $\sim 123/130$ down to $68/130$ (damage partially masked if scored only after structural post-processing such as linear-sum assignment). Always evaluate unconstrained raw logits alongside post-processed task metrics, and enforce an explicit joint all-skill stopping rule ($1{:}2$ old-to-new loss weighting preserved $100\%$ B retention while restoring A in $15$ updates~\cite{tigaloop}).
+\item \textbf{Error-Gap Learning-Rate Tapering and Retention Interference.} Tapering the learning rate downward in proportion to remaining errors reduced total Euclidean parameter-path travel $\sum_t \|\Delta\theta_t\|_2$ by $24.1\%$ compared with a fixed rate, yet took more updates and accumulated \emph{greater} subsequent interference error on the unpractised skill across all six directional seed tests~\cite{tigaloop}: smaller parameter movement does not imply a wider or more interference-resistant basin.
+\item \textbf{Pre-Emptive Current-to-Parent Logit Margin-Ratio Replay.} Binary accuracy stays flat until a skill's logit lead crosses zero. Writing $m_i(\theta) = z_{y_i}(\theta) - \max_{j\ne y_i} z_j(\theta)$ for example $i$'s true-vs-competitor logit margin and $m_{i,\mathrm{parent}} > 0$ for its margin at the preserved parent checkpoint, ranking replay candidates by active errors ($m_i < 0$) first and smallest positive margin ratio $r_i = m_{i,\mathrm{curr}} / m_{i,\mathrm{parent}}$ second (verified deterministically in \texttt{code/frontier\_checks.py}) refreshes weakening capabilities \emph{before} answers flip, reducing cumulative review-group errors over $40$ updates from $33.17$ (uniform rotating replay) and $9.33$ (error-only replay) to $0.00$ across all six validation branches~\cite{tigaloop}.
+\end{enumerate}
+
+The same controlled comparison applies when grafting a visual encoder onto a frozen or trainable language checkpoint, or when reweighting masked tokens by autoregressive importance scores~\cite{focus}, where inverse-probability weighting $1/p$ corrects marginal position inclusion without restoring the uncorrupted conditioning distribution over surrounding context words.
+
+\section{Controlled Splits and Rule-Aware Scoring on Withheld Combinations}\label{lab}
+
+In Section~\ref{seat:confound} we examined single-row confounders; consider now a two-sided bus row with two seats to the left of the aisle ($a\in\{0,1\}$ indexing whether the left or right seat of the left pair is free) and two seats to the right of the aisle ($b\in\{0,1\}$ indexing the free seat of the right pair). Reading availability from left to right encodes $(a,b)=(0,1)$ (both window seats free) as the four-pixel binary vector $(1,0,0,1)$:
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily]
+\foreach \x/\status in {-2.5/free,-1.35/taken,1.35/taken,2.5/free}{
+  \draw[rounded corners=2pt,ink,thick] (\x-.48,-.43) rectangle (\x+.48,.43);
+  \node at (\x,0) {\status};}
+\node[ink] at (0,0) {aisle};
+\end{tikzpicture}
+\end{center}
+
+Across $16$ city-guide editions $e\in\{0,\dots,15\}$ and all $4$ seating plans $(a,b)\in\{0,1\}^2$, withhold into the test split precisely the $16$ combinations satisfying
+\[
+ (e + 2a + b)\bmod 4 = 0,
+\]
+leaving $48$ training examples in which every edition sees three of the four plans and every plan appears in twelve editions.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.64cm,y=.65cm,font=\small\sffamily]
+\foreach \e in {0,...,15}{
+\node at (\e,1){\e};
+\foreach \j in {0,...,3}{
+\pgfmathtruncatemacro{\tst}{mod(\e+\j,4)}
+\ifnum\tst=0 \fill[ochre] (\e-.42,-\j-.42) rectangle ++(.84,.84);
+\else\fill[teal!22] (\e-.42,-\j-.42) rectangle ++(.84,.84);\fi}}
+\foreach \y/\name in {0/00,1/01,2/10,3/11}\node[left] at (-.65,-\y){\name};
+\node at (7.5,2){Edition};
+\end{tikzpicture}
+\caption{Compositional Split Over 64 Edition-Plan Pairs. Orange cells mark the 16 withheld test combinations; shaded teal cells mark the 48 training combinations.}
+\end{figure}
+
+Notice the adversarial trap built into this benchmark split: a blind language model that ignores the pixels and memorises the empirical training conditional $P_{\mathrm{train}}(a,b\mid e)$ assigns zero probability to the withheld combination and scores $0\%$ on the test split (worse than $25\%$ uniform guessing). Conversely, a shortcut learner that knows the benchmark construction rule, returning for edition $e$ whichever pair $(a,b)$ was \emph{absent} from edition $e$ during training, achieves $16/16 = 100\%$ on the withheld test set without ever reading a single pixel. Evaluating every candidate across \emph{all four} plans within each edition breaks the tie immediately, because any function of edition $e$ alone can match at most one of the four drawings in that edition ($16/64$ overall).
+
+\subsection{Decoder Implementation and Rule-Aware Benchmark Scoring}
+
+The compact decoder in \texttt{code/seats.py} implements RoPE, Grouped-Query Attention ($h=4$ query heads, $g=2$ KV groups, head width $a=12$, residual width $d=48$), SwiGLU ($f=128$), $L=2$ blocks, vocabulary $|V|=22$, and a $4\times 48$ pixel projection at position $0$, totalling
+\[
+ 22(48)+4(48)+2\bigl\{2(48)(48+24)+3(48)(128)\bigr\}+5(48)
+ =52{,}176\text{ parameters}.
+\]
+
+\lstinputlisting[language=Python,firstline=1,lastline=40,caption={Rotary Positional Embeddings and Grouped-Query Causal Attention}]{code/seats.py}
+
+\lstinputlisting[language=Python,firstline=42,lastline=76,caption={Tied Vocabulary Readout and Compositional Holdout Construction}]{code/seats.py}
+
+In \texttt{code/edition.py}, autoregressive greedy decoding predicts the left-pair seat from the start marker, edition token and permitted pixels, appends its own predicted token, and then predicts the right-pair seat, comparing the visual decoder, the blind zero-pixel decoder, and the missing-combination shortcut rule across seeds $314\dots 317$:
+
+\lstinputlisting[language=Python,firstline=6,lastline=16,caption={Sequential Two-Token Greedy Generation From Edition and Pixel Inputs}]{code/edition.py}
+
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Evaluation procedure & Seen (48) & Withheld (16) & Complete (64)\\\midrule
+Missing-combination rule & 0 & 16 & 16\\
+Blind decoder (zero pixels) & 16 & 0 & 16\\
+Visual decoder (with pixels) & 48 & 16 & 64\\\bottomrule
+\end{tabular}
+\end{center}
+
+Check the exact training-set cross-entropy floors as well (\texttt{code/seats.py}, lines 78 onward):
+
+\lstinputlisting[language=Python,firstline=78,caption={Deterministic Training, Step-99 Checkpoint Replay and Pixel-Swap Control}]{code/seats.py}
+
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Input condition & Training loss (nats) & Withheld accuracy & Pixel-swapped accuracy\\\midrule
+True pixels & 0.62995 & 16/16 & 0/16\\
+Zero pixels & 0.97407 & 0/16 & 0/16\\\bottomrule
+\end{tabular}
+\end{center}
+
+Given a four-pixel drawing at position $0$, exactly $12$ training editions remain conditionally equiprobable and both seat tokens plus end marker are deterministic, placing the theoretical training loss minimum at $\log(12)/4 = 0.62123$ nats per token (not $\log(16)/4 = 0.69315$, which ignores the compositional holdout correlation and would falsely place the measured $0.62995$ below Bayes optimal.); without pixels, all $48$ training rows are equiprobable, giving floor $\log(48)/4 = 0.96780$ nats.
+
+\section{Common Loss Denominators, Paired Resampling and Early-Signal Benchmarks}
+
+Comparing checkpoints reliably across tokenisers, context lengths and ablation scales requires aligning loss denominators, clustering bootstrap variance by document family, and selecting evaluation tasks whose signal emerges well above noise at small compute budgets.
+
+\subsection{Bits per Byte, Sliding Windows and Paired Cluster Bootstrap}
+
+Across a held-out corpus with sequence loss sums $s_i$ and valid target counts $n_i$, report pooled token cross-entropy $\bar\ell = \sum_i s_i / \sum_i n_i$ and perplexity $\exp(\bar\ell)$ (averaging per-document perplexities $\frac1M\sum_i \exp(s_i/n_i)$ overweights short noisy strings by Jensen's inequality). When comparing two lossless tokenisers over identical raw UTF-8 files of total byte length $B_{\mathrm{UTF8}}$, convert summed negative log-likelihood directly into bits per byte:
+\[
+ \mathrm{BPB} = \frac{\sum_i s_i}{B_{\mathrm{UTF8}}\,\log 2}.
+\]
+When evaluating documents longer than the model's context window $T$, advance a sliding window by stride $S \le T$ (for instance $T=2048, S=512$) and mask the leading $T-S$ overlap positions so every token in the corpus is scored \emph{exactly once} with at least $T-S$ tokens of preceding context after the first window.
+
+When comparing binary question-answering accuracies of models A and B on the same $N=1{,}000$ items, say $620$ both right, $190$ both wrong, $110$ only B right, and $80$ only A right, paired scoring exploits the positive correlation on the $810$ tied items: defining $X_i = \mathbf 1\{\text{B right}\} - \mathbf 1\{\text{A right}\}\in\{-1,0,1\}$ gives mean gain $\bar X = (110-80)/1000 = +0.030$ with paired standard error $\sqrt{(0.19 - 0.03^2)/999} = 0.01376$ ($95\%$ interval $[+0.003, +0.057]$), far tighter than an unpaired two-sample binomial interval. Whenever multiple items share a passage, guide or drawing, resample whole document clusters rather than individual questions:
+
+\begin{lstlisting}[caption={Cluster-Bootstrap Confidence Interval for Paired Token Loss}]
+record loss sums (s_A, s_B) and valid token counts n for each guide family
+repeat 10000 times:
+    sample G guide families with replacement from the G test families
+    pool sum(s_A)/sum(n) and sum(s_B)/sum(n) across sampled families
+    record delta = pooled_loss_B - pooled_loss_A
+report observed delta and empirical 2.5th and 97.5th percentiles
+\end{lstlisting}
+
+For generative code benchmarks evaluated across $n$ stochastic completions per problem at declared temperature, if $c$ completions pass held-out unit tests, report the unbiased estimator~\cite{rdcode}
+\[
+ \mathrm{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}
+\]
+rather than raw greedy decode accuracy alone, and run decontamination audits (Chapter~\ref{data}) alongside multi-metric scenario reporting as in HELM~\cite{eval}.
+
+\subsection{Designing an Early-Signal Base-Model Evaluation Suite}
+
+A pervasive mistake in new pretraining projects is judging $1\text{B}\text{ to }3\text{B}$ architecture and data ablations trained for $30\text{B}\text{ to }100\text{B}$ tokens using the same end-of-run leaderboard benchmarks used to market $70\text{B}$ models trained on $15\text{T}$ tokens. As systematised in open evaluation studies (\texttt{OLMES}~\cite{rdol}, Signal-to-Noise benchmarking~\cite{rdsignal,rdqian}, and \emph{The Smol Training Playbook}~\cite{smolplay}), every task admitted to an ablation decision suite must satisfy four quantitative properties:
+\begin{enumerate}
+\item \textbf{Monotonicity.} Score progresses smoothly upward as a single run consumes more tokens, rather than oscillating randomly around a flat baseline before jumping discontinuously near cooldown.
+\item \textbf{Low Run-to-Run Noise.} Standard deviation across step-adjacent checkpoints and independent random seeds is small compared with the $0.5\text{ to }1.5$ percentage-point shifts produced by genuine data-mixture or architecture improvements.
+\item \textbf{Early Above-Random Signal.} Accuracy separates decisively from the random-guessing floor at small FLOP budgets ($10^{19}\text{ to }10^{20}$ FLOPs, e.g., $1\text{B}$ parameters at $30\text{B}\text{ to }50\text{B}$ tokens), where HellaSwag, ARC-Easy, PIQA, CommonsenseQA and FineWeb-Edu/Paloma~\cite{rdpal} domain losses already resolve differences clearly.
+\item \textbf{Scale Ranking Consistency.} If intervention A beats intervention B on the $1\text{B}$ proxy suite, A continues to beat B when scaled to $8\text{B}$ or $70\text{B}$ parameters.
+\end{enumerate}
+
+The single most decisive design choice for obtaining early signal on multiple-choice knowledge benchmarks (MMLU, ARC-Challenge, OpenBookQA) is \textbf{Cloze Formulation (\texttt{CF}) versus Multiple-Choice Format (\texttt{MCF})}~\cite{rdol,smolplay}:
+\begin{itemize}
+\item Under \textbf{Multiple-Choice Format (\texttt{MCF})}, the prompt lists labelled options \texttt{(A) Paris (B) Lyon (C) Marseille (D) Nice} followed by \texttt{Answer:} and compares the single-token probabilities assigned to \texttt{' A'}, \texttt{' B'}, \texttt{' C'}, \texttt{' D'}. Answering correctly requires not only knowing that Paris is the capital of France, but also executing in-context \emph{symbol binding} between the proposition and its arbitrary label letter \texttt{A}. Below roughly $10^{21}\text{ to }10^{22}$ pretraining FLOPs (a $1\text{B}\text{ to }3\text{B}$ model under $100\text{B}\text{ to }300\text{B}$ tokens), base models have not yet formed reliable symbol-binding induction circuits, causing \texttt{MCF} MMLU to flatline at the $25\%$ random floor and falsely report zero difference between a mediocre web crawl and a high-grade educational mixture.
+\item Under \textbf{Cloze Formulation (\texttt{CF})}, the prompt omits the letter menu (\texttt{The capital of France is}) and evaluates the conditional log-probability $\sum_{t=1}^{|c_j|} \log p_\theta(c_{j,t}\mid x, c_{j,<t})$ of each candidate answer string $c_j$ directly. Because raw summed log-probabilities penalise multi-token completions while naive token-count division $\frac{1}{|c_j|}$ introduces tokeniser-fertility bias, frontier evaluation suites normalise \texttt{CF} scores either by \textbf{character / byte length} of $c_j$ or by unconditional answer prior $\log p_\theta(c_j\mid \text{\texttt{Answer:}})$ (\texttt{PMI} normalisation~\cite{rdol}). Character-normalised \texttt{CF} yields smooth, monotonic, low-variance discrimination on MMLU and ARC from the first $20\text{B}$ tokens of a $1\text{B}$ proxy run, allowing teams to rely on \texttt{CF} throughout early data and architecture ablations and add \texttt{MCF} plus generative math/code suites (\texttt{GSM8K}, \texttt{HumanEval}) once main-run or mid-training scale crosses the symbol-binding threshold~\cite{smolplay}.
+\end{itemize}
+
+\subsection{Trajectories Across Training Time and Counterfactual Controls}
+
+Inspection across dense checkpoint series such as Pythia~\cite{pyt} shows that smooth aggregate cross-entropy curves emerge from averaging thousands of abrupt item-level phase transitions~\cite{step}: if item $i$ drops by one nat at threshold step $\tau_i$, the corpus mean at step $t$ simply traces the smooth empirical CDF $\frac1N\sum_i \mathbf 1\{\tau_i \le t\}$. Always pair accuracy metrics with invariance swaps: Chan et al.~\cite{entity} show that entity-comparison accuracy of $50\%$ can mask deterministic first-position bias (exposed immediately when every item reverses answer upon swapping entity order); Rooryck et al.~\cite{cs} separate target-language entry probability from semantic preservation across bilingual switch points; Liu et al.~\cite{jen} calibrate latent video objectives against downstream temporal tasks; and Hu~\cite{phase} reports associations between internal representation geometry and downstream task transitions that still require causal interventions (Chapter~\ref{rd:patch}) to verify mechanistically.
+
+\begin{figure}[htbp]\centering
+\resizebox{.48\linewidth}{!}{\stationmap{38}{41}}\hfill
+\resizebox{.48\linewidth}{!}{\stationmap{41}{38}}
+\caption{Counterfactual Bus-Route Map Pair Testing Visual Reading Against Timetable Recall}
+\end{figure}
+
+Apply that counterfactual discipline directly to the railway-station map from the Preface: score a pair as correct only when the checkpoint answers \texttt{38} on the left drawing and \texttt{41} on the swapped right drawing with identical surrounding text, then query the lake stop and swap vertical Park/Lake layout on a second pair so neither memorised timetables nor a fixed ``read the upper box'' spatial heuristic can pass the acceptance gate.
+
+\chapter{Mid-Training Reasoning and the Post-Training Interface}\label{post}
+
+Pretraining no longer ends when a base model finishes cooling down on web text. In a modern frontier pipeline, the final $5\text{ to }15\%$ of pretraining compute (\texttt{mid-training} / long-context and reasoning annealing across $18\text{T}$ to $25\text{T}$-token curricula~\cite{qwen25,internlm2,olmo,mimo}) and the subsequent post-training pipeline, Supervised Fine-Tuning (\texttt{SFT}), Preference Optimisation (\texttt{DPO}/\texttt{APO}/\texttt{KTO}), Reinforcement Learning with Verifiable Rewards (\texttt{RLVR} via \texttt{GRPO}/\texttt{DAPO}), and On-Policy Knowledge Distillation (\texttt{GKD}/\texttt{GOLD}), form one tightly coupled engineering system~\cite{dsr1,qwen,tulu3,smolplay}. Choices frozen during base tokeniser and pretraining design can either support clean post-training scaling or cripple a multi-million-dollar checkpoint before alignment even begins.
+
+\section{Special Tokens, Chat Templates and Hybrid Reasoning Control}
+
+Three base-model interface invariants govern the handoff from pretraining to post-training:
+\begin{enumerate}
+\item \textbf{Pre-Allocated Atomic Control Tokens.} Reserve dedicated, unsplit vocabulary IDs (typically $32\text{ to }256$ slots padded to a multiple of $128$ for Tensor Core alignment, Chapter~\ref{d:tokens}) for turn delimiters (\texttt{<|im\_start|>}, \texttt{<|im\_end|>}), reasoning delimiters (\texttt{<think>}, \texttt{</think>}), tool-call brackets (\texttt{<tool\_call>}, \texttt{</tool\_call>}, \texttt{<tool\_response>}), and modality anchors \emph{before} base pretraining starts. Adding control strings post-hoc as multi-token text sequences lets BPE merge delimiter characters inconsistently with adjacent newlines (\texttt{\}\textbackslash n} vs.\ \texttt{\}} + \texttt{\textbackslash n}), causing stop-token detectors to miss end-of-turn markers and introducing the $\log(1+Z'/Z)$ readout perturbation of Section~\ref{continue}. During mid-training annealing, include a few percent of synthetic chat-formatted and reasoning-trace documents using these exact control IDs so their input and readout embeddings warm up naturally alongside the backbone~\cite{smollm3,smolplay}.
+\item \textbf{Hybrid Thinking Modes (\texttt{/think} vs.\ \texttt{/no\_think}).} Frontier reasoning models such as Qwen3~\cite{qwen} and SmolLM3~\cite{smollm3,smolplay} unify fast direct responses and long chain-of-thought deliberation inside a single checkpoint via explicit system or user mode flags (\texttt{/think} and \texttt{/no\_think}). Under \texttt{/no\_think}, the assistant emits an empty reasoning block \texttt{<think>\textbackslash n\textbackslash n</think>} followed immediately by the concise answer, preserving a single uniform structural grammar across modes so downstream parsers and KV-cache prefix routers never break when users toggle reasoning budget turn by turn.
+\item \textbf{Multi-Turn Thinking-Trace Stripping.} In a multi-turn dialogue $(u_1, a_1, \dots, u_K, a_K)$ where each assistant turn $a_k = (c_k, r_k)$ comprises an internal trace \texttt{<think>} $c_k$ \texttt{</think>} and a visible response $r_k$, formatting turn $k$ during both SFT and RL formats historical turns $j < k$ using \emph{only} visible responses $(u_j, r_j)$ while stripping all prior \texttt{<think>} $c_j$ \texttt{</think>} spans, supervising \texttt{<think>} $c_k$ \texttt{</think>} $r_k$ solely on the active target turn $k$~\cite{dsr1,qwen,smolplay}. Retaining historical thinking blocks across multi-turn prompts would exhaust a $32\text{K}$ context window within three turns, leak self-contradictory abandoned scratchpads into future conditioning prefixes, and create a severe train-test mismatch against production serving APIs that discard \texttt{<think>} tokens from conversation history once $r_j$ is delivered.
+\end{enumerate}
+
+\section{Supervised Fine-Tuning, Prompt Loss Masking and Packing Coupling}
+
+Given formatted instruction-response token sequences $x_{1:T}$ annotated with a binary assistant-completion mask $m_t\in\{0,1\}$ ($m_t=0$ on system prompts, user turns and injected tool outputs; $m_t=1$ on assistant \texttt{<think>} traces, tool calls, visible replies and \texttt{<|im\_end|>} stop tokens), SFT minimises masked token cross-entropy~\cite{tulu3}:
+\[
+ \mathcal L_{\mathrm{SFT}}(\theta)
+ = -\frac{\sum_{b=1}^B \sum_{t=1}^{T_b} m_{b,t}\log \pi_\theta(x_{b,t}\mid x_{b,<t})}
+         {\sum_{b=1}^B \sum_{t=1}^{T_b} m_{b,t}}.
+\]
+Notice two subtle engineering interactions documented in \emph{The Smol Training Playbook}~\cite{smolplay}:
+\begin{itemize}
+\item \textbf{EOS Masking Bugs.} Forgetting to set $m_t=1$ on the turn-closing \texttt{<|im\_end|>} token (or masking repeated \texttt{<|endoftext|>} padding tokens inconsistently with \texttt{<|im\_end|>}) produces a model that answers accurately and then rambles endlessly until hitting \texttt{max\_tokens} because it was never rewarded for terminating a turn.
+\item \textbf{Sequence Packing and Effective Batch-Size Coupling.} SFT datasets exhibit extreme length skew, from $40$-token chat turns to $16{,}384$-token math proofs. Switching from padded single-conversation rows (where $75\%$ of tensor slots are padding zeros) to packed multi-conversation rows of length $T_{\mathrm{pack}}=16{,}384$ with block-diagonal varlen FlashAttention masks (\texttt{cu\_seqlens}) leaves mathematical per-example attention isolated yet multiplies the number of \emph{supervised assistant tokens} $\sum m_{b,t}$ per step by $4\times$ to $8\times$. If you enable packing without rescaling \texttt{gradient\_accumulation\_steps} or peak learning rate $\eta_{\max}$, you have silently quadrupled the effective global batch size and quartered the total number of optimiser updates, often degrading instruction-following sharpness while mistakenly blaming ``cross-sequence packing contamination.'' Always define SFT batch size in \emph{supervised target tokens per optimiser update} (\texttt{sum(m)}) and use exact global token reduction across DDP/FSDP ranks (Chapter~\ref{sys:distribution}).
+\end{itemize}
+
+\section{Preference Optimisation from Bradley-Terry to DPO, APO and KTO}
+
+Supervised fine-tuning maximises likelihood on positive demonstrations without teaching the model to suppress plausible-sounding hallucinations or subtle arithmetic slips sitting at high base-model probability. Classical Reinforcement Learning from Human Feedback (\texttt{RLHF}) fits a scalar reward model $r_\phi(x,y)$ on pairwise preference triples $(x, y_w, y_l)$ ($y_w \succ y_l$ denoting the preferred over dispreferred completion) under the Bradley-Terry likelihood
+\[
+ P(y_w \succ y_l\mid x) = \sigma\bigl(r(x,y_w) - r(x,y_l)\bigr),
+ \qquad
+ \sigma(u) = \frac{1}{1 + e^{-u}},
+\]
+and then optimises the policy $\pi_\theta$ against a KL-divergence trust region anchored at the SFT reference policy $\pi_{\mathrm{ref}}$:
+\[
+ \max_{\pi_\theta}\ \mathbb E_{x\sim\mathcal D,\ y\sim\pi_\theta(\cdot\mid x)}[r(x,y)]
+ - \beta\, D_{\mathrm{KL}}\bigl(\pi_\theta(\cdot\mid x)\,\big\|\,\pi_{\mathrm{ref}}(\cdot\mid x)\bigr).
+\]
+
+\subsection{Closed-Form Reparameterisation of Direct Preference Optimisation}
+
+Observe that for any fixed prompt $x$ and temperature $\beta > 0$, the KL-regularised objective rearranges directly into a single KL divergence against an explicit Gibbs distribution:
+\begin{align*}
+ \mathbb E_{y\sim\pi_\theta}[r(x,y)] &- \beta\sum_y \pi_\theta(y\mid x)\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}\\
+ &= -\beta\sum_y \pi_\theta(y\mid x)\log\frac{\pi_\theta(y\mid x)}{\frac{1}{Z(x)}\pi_{\mathrm{ref}}(y\mid x)\exp\bigl(r(x,y)/\beta\bigr)} + \beta\log Z(x),
+\end{align*}
+where $Z(x) = \sum_y \pi_{\mathrm{ref}}(y\mid x)\exp\bigl(r(x,y)/\beta\bigr)$ is independent of $\pi_\theta$. Because $D_{\mathrm{KL}}\ge 0$ with equality if and only if the distributions match everywhere, the unique global optimum is
+\[
+ \pi^*(y\mid x) = \frac{1}{Z(x)}\pi_{\mathrm{ref}}(y\mid x)\exp\!\left(\frac{r(x,y)}{\beta}\right)
+ \quad\Longleftrightarrow\quad
+ r(x,y) = \beta\log\frac{\pi^*(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)} + \beta\log Z(x).
+\]
+Substituting this exact reward reparameterisation into the Bradley-Terry pairwise difference $r(x,y_w) - r(x,y_l)$ cancels the intractable sum-over-all-strings $\beta\log Z(x)$ identically. Replacing $\pi^*$ by the parametric policy $\pi_\theta$ yields the \textbf{Direct Preference Optimisation (\texttt{DPO})} objective of Rafailov et al.~\cite{dpo}:
+\[
+ \mathcal L_{\mathrm{DPO}}(\theta)
+ = -\mathbb E_{(x,y_w,y_l)}\left[\log\sigma\!\left(
+   \beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}
+   - \beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}
+ \right)\right].
+\]
+Differentiating $\mathcal L_{\mathrm{DPO}}(\theta)$ using $\frac{\mathrm d}{\mathrm du}[-\log\sigma(u)] = 1-\sigma(u) = \sigma(-u)$ exposes the exact gradient mechanics. Writing $\hat r_\theta(x,y) = \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}$, we obtain
+\[
+ \nabla_\theta\mathcal L_{\mathrm{DPO}}(\theta)
+ = -\beta\,\mathbb E_{(x,y_w,y_l)}\Bigl[
+   \underbrace{\sigma\bigl(\hat r_\theta(x,y_l) - \hat r_\theta(x,y_w)\bigr)}_{\text{implicit margin error weight}}
+   \bigl(\nabla_\theta\log\pi_\theta(y_w\mid x) - \nabla_\theta\log\pi_\theta(y_l\mid x)\bigr)
+ \Bigr].
+\]
+
+\subsection{Likelihood Displacement and Anchored / Unpaired Alternatives}
+
+Look closely at that DPO gradient: the loss depends \emph{only} on the log-ratio difference $\hat r_\theta(x,y_w) - \hat r_\theta(x,y_l)$, leaving the absolute likelihood $\log\pi_\theta(y_w\mid x)$ underdetermined. When $y_w$ and $y_l$ are near-identical chain-of-thought derivations differing only in one arithmetic step on line $18$, their sequence score gradients $g_w = \nabla_\theta\log\pi_\theta(y_w\mid x)$ and $g_l = \nabla_\theta\log\pi_\theta(y_l\mid x)$ are strongly positively aligned ($g_w^\top g_l \approx \|g_w\|_2^2$). A step along $g_w - g_l$ with asymmetric curvature or unnormalised length frequently satisfies $\hat r_\theta(x,y_w) - \hat r_\theta(x,y_l) \gg 0$ by \textbf{driving both $\log\pi_\theta(y_w\mid x)$ and $\log\pi_\theta(y_l\mid x)$ downward} ($\hat r_\theta(y_w) = -1.5$, $\hat r_\theta(y_l) = -6.0$) while shifting probability mass onto unintended out-of-support tokens, a failure mode known as \emph{likelihood displacement} that severely degrades math and code accuracy over extended DPO epochs~\cite{apo,smolplay}.
+
+Three practical remedies control likelihood displacement depending on data format and HBM budget:
+\begin{itemize}
+\item \textbf{Anchored Preference Optimisation (\texttt{APO}~\cite{apo}) and SFT Anchor Mixing.} \texttt{APO} replaces unconstrained margin maximisation with explicit directional anchors on $\hat r_\theta(x,y_w)$ and $\hat r_\theta(x,y_l)$ independently (for instance, \texttt{APO-zero} pushes $\hat r_\theta(y_w) > 0$ upward while pushing $\hat r_\theta(y_l) < 0$ downward; \texttt{APO-down} bounds winning drift when $\pi_{\mathrm{ref}}$ is already strong, or teams add a small $0.05\text{ to }0.10\,\mathcal L_{\mathrm{SFT}}(y_w)$ NLL anchor term).
+\item \textbf{Kahneman-Tversky Optimisation (\texttt{KTO}~\cite{kto}).} When production logs or synthetic verifiers provide \emph{unpaired} binary labels $(x, y, \text{desirable/undesirable})$ rather than matched pairs $(y_w, y_l)$ on identical prompts, \texttt{KTO} compares each individual sequence's implicit reward $\hat r_\theta(x,y)$ against an estimated batch KL reference point $z_{\mathrm{ref}} = \mathbb E_{x', y'\sim\pi_\theta}[\beta D_{\mathrm{KL}}(\pi_\theta\|\pi_{\mathrm{ref}})]$ through a bounded prospect-theoretic utility curve, matching or outperforming DPO without pair construction while naturally resisting paired-prefix likelihood collapse.
+\item \textbf{Odds Ratio Preference Optimisation (\texttt{ORPO}~\cite{orpo}).} When GPU memory is tight, keeping a frozen copy $\pi_{\mathrm{ref}}$ alongside trainable $\pi_\theta$ doubles model weight HBM; \texttt{ORPO} folds a reference-free log-odds-ratio penalty $-\lambda\log\sigma\!\left(\log\frac{\mathrm{odds}_\theta(y_w\mid x)}{\mathrm{odds}_\theta(y_l\mid x)}\right)$ where $\mathrm{odds}_\theta(y\mid x) = \frac{\bar p_\theta(y\mid x)}{1 - \bar p_\theta(y\mid x)}$ directly into single-stage SFT, useful for lightweight ablations though explicit $\pi_{\mathrm{ref}}$-anchored DPO/APO remains superior for multi-stage frontier reasoning pipelines~\cite{tulu3,smolplay}.
+\end{itemize}
+
+\section{Reinforcement Learning with Verifiable Rewards, GRPO and DAPO}
+
+Static offline preference pairs can only rank completions generated by an earlier policy; once $\pi_\theta$ shifts, offline DPO neither explores novel multi-step proof strategies nor discovers its own fresh reasoning errors. \textbf{Reinforcement Learning with Verifiable Rewards (\texttt{RLVR})}, pioneered at scale by DeepSeekMath~\cite{grpo}, DeepSeek-R1~\cite{dsr1}, Kimi~k1.5~\cite{kimik15}, T{\"u}lu~3~\cite{tulu3} and Mistral's pure-RL Magistral stack~\cite{magistral}, closes the loop online using \emph{deterministic programmatic verifiers} (exact symbolic mathematical equivalence checkers, unit-test sandboxes, schema validators and formal proof assistants) that return unhackable ground-truth rewards $R(q, o)\in\{0,1\}$ (plus optional lightweight format and target-language checks~\cite{magistral}) without training a neural reward model.
+
+\subsection{Eliminating the Critic via Group Relative Policy Optimisation}
+
+Standard PPO maintains a trainable value/critic network $V_\psi(s_t)$ of comparable size to $\pi_\theta$, doubling parameter and optimiser memory while struggling to assign credit across $16{,}000$-token chains of thought where reward arrives solely at the final boxed answer. \textbf{Group Relative Policy Optimisation (\texttt{GRPO}~\cite{grpo})} drops the critic completely: for each prompt $q$, sample a group of $G$ full rollouts $\{o_1,\dots,o_G\}\sim\pi_{\theta_{\mathrm{old}}}(\cdot\mid q)$ (typically $G\in\{8, 16, 64\}$), score each rollout with the verifier to obtain scalar rewards $R_1,\dots,R_G$, and broadcast the group-standardised outcome advantage across all tokens $t\in\{1,\dots,|o_i|\}$ of rollout $i$:
+\[
+ \hat A_{i,t} = \hat A_i = \frac{R_i - \operatorname{mean}(R_1,\dots,R_G)}{\operatorname{std}(R_1,\dots,R_G) + \varepsilon}.
+\]
+Writing the token importance ratio $r_{i,t}(\theta) = \frac{\pi_\theta(o_{i,t}\mid q, o_{i,<t})}{\pi_{\theta_{\mathrm{old}}}(o_{i,t}\mid q, o_{i,<t})}$, original GRPO maximises the clipped surrogate with per-token unbiased KL estimator against $\pi_{\mathrm{ref}}$:
+\begin{align*}
+ \mathcal J_{\mathrm{GRPO}}(\theta)
+ = \mathbb E_{q,\{o_i\}}\Biggl[
+   \frac{1}{G}\sum_{i=1}^G \frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+   \Bigl(&\min\bigl(r_{i,t}(\theta)\hat A_i,\ \operatorname{clip}(r_{i,t}(\theta), 1-\varepsilon, 1+\varepsilon)\hat A_i\bigr)\\
+   &- \beta\, \mathbb D_{\mathrm{KL}}\bigl(\pi_\theta\,\|\,\pi_{\mathrm{ref}}\bigr)_{i,t}
+   \Bigr)
+ \Biggr].
+\end{align*}
+
+\subsection{Length-Hacking Dilution and DAPO Stabilisation}
+
+Inspect the sample-averaged normalisation factor $\frac{1}{G|o_i|}$ inside $\mathcal J_{\mathrm{GRPO}}$. Suppose a group of $G=2$ rollouts contains one concise \emph{correct} proof $o_1$ of length $|o_1|=256$ ($\hat A_1 = +1$) and one rambling \emph{incorrect} trace $o_2$ of length $|o_2|=4{,}096$ ($\hat A_2 = -1$). Because original GRPO divides rollout $i$'s token sum by $|o_i|$, every token in the concise right answer receives positive weight $+\frac{1}{512}$, whereas every token in the $16\times$-longer wrong trace receives negative penalty $-\frac{1}{8192}$, diluting per-token punishment on failed traces sixteenfold in proportion to their verbosity. Over thousands of RL steps, the policy learns to \textbf{length-hack}: stretching uncertain or failing derivations to maximum context length to dilute per-token negative gradient while keeping easy correct answers short, alongside suffering premature \emph{entropy collapse} when symmetric clipping $1+\varepsilon = 1.20$ prevents rare exploratory reasoning tokens ($p_{\mathrm{old}}=0.005 \to 0.006$) from gaining probability mass.
+
+\textbf{DAPO (\texttt{Decoupled Clip and Dynamic Sampling Policy Optimisation}~\cite{dapo})} resolves these pathologies via four clean mathematical modifications (whose exact gradient ratios are verified in \texttt{code/frontier\_checks.py}):
+\begin{enumerate}
+\item \textbf{Token-Level Global Policy-Gradient Loss.} Replace sample-wise $\frac{1}{G}\sum_i \frac{1}{|o_i|}\sum_t$ by global active-token normalisation across the group:
+\begin{align*}
+ \mathcal J_{\mathrm{DAPO}}(\theta)
+ = \mathbb E_{q,\{o_i\}}\Biggl[
+   \frac{1}{\sum_{i=1}^G |o_i|}\sum_{i=1}^G\sum_{t=1}^{|o_i|}
+   \min\Bigl(&r_{i,t}(\theta)\hat A_i,\\
+   &\operatorname{clip}\bigl(r_{i,t}(\theta),\, 1-\varepsilon_{\mathrm{low}},\, 1+\varepsilon_{\mathrm{high}}\bigr)\hat A_i\Bigr)
+ \Biggr],
+\end{align*}
+weighting every generated token equally so a $4{,}096$-token wrong rollout incurs $16\times$ more cumulative negative update than a $256$-token wrong rollout, eliminating length-hacking dilution while letting valid long proofs earn reward when they solve hard problems.
+\item \textbf{Asymmetric Decoupled Clipping (\texttt{Clip-Higher}).} Decouple the lower trust-region clip $\varepsilon_{\mathrm{low}}=0.20$ (protecting against destructive probability deletion) from a wider upper clip $\varepsilon_{\mathrm{high}}=0.28$, allowing low-probability insightful pivot tokens (``Wait, let us check the boundary case...'') to increase probability rapidly and sustaining policy entropy throughout long RL runs without an auxiliary entropy bonus.
+\item \textbf{Dynamic Non-Zero-Variance Group Sampling.} Whenever all $G$ rollouts on prompt $q$ succeed ($R_1=\dots=R_G=1$) or all fail ($R_1=\dots=R_G=0$), $\hat A_i = 0$ identically: the prompt contributes \emph{zero} gradient while shrinking the effective batch size of informative prompts and destabilising gradient variance late in training. Dynamic sampling filters out zero-variance groups online and continues drawing prompts until every optimiser step contains a fixed quota of informative mixed-outcome groups.
+\item \textbf{Soft Overlong Punishment.} Truncating a valid in-progress proof at \texttt{max\_tokens} and assigning hard reward $0$ punishes sound reasoning steps solely for running out of budget; masking truncated rollouts or applying a smooth linear length penalty over a buffer zone $[L_{\max}-L_{\mathrm{cache}}, L_{\max}]$ suppresses endless repetition loops without corrupting reasoning credit assignment.
+\end{enumerate}
+
+\subsection{MoE Router Drift, Rollout Routing Replay and Quantised RL}\label{post:moerl}
+
+Apply an online GRPO or DAPO loop that runs stably on a dense $32\text{B}$ model to a fine-grained $256$-expert top-$8$ MoE, and training frequently collapses within a few hundred updates even when clipping and dynamic sampling are configured properly. Trace what happens between the actor inference engine (\texttt{vLLM} or \texttt{SGLang}) generating rollout tokens $o_{i,t}\sim\pi_{\theta_{\mathrm{old}}}$ and the distributed learner (\texttt{Megatron-Core} or \texttt{FSDP2}) re-evaluating $\pi_\theta(o_{i,t}\mid q, o_{i,<t})$ for backpropagation.
+
+Two distinct $10\%$ routing shifts compound between rollout generation and gradient updates~\cite{moehandbook}. First, even at \emph{identical} weights $\theta = \theta_{\mathrm{old}}$ prior to any gradient step, the inference server executes paged-attention and low-batch decode GEMMs while the trainer executes packed-sequence FlashAttention and large-tile grouped GEMMs in a different floating-point reduction order: feeding \texttt{SGLang} rollouts on Qwen3-30B-A3B into \texttt{Megatron}, Ma et al.~\cite{moer3} measure that roughly $10\%$ of individual layer-routers pick different experts, compounding across depth so \textbf{$94\%$ of rollout tokens activate a different expert subset in at least one layer}. Second, in off-policy or asynchronous RL where rollout weights lag the learner, Zheng et al.~\cite{gspo} measure that a single gradient update flips roughly $10\%$ of activated expert assignments on the same trajectory. Monitoring the mean absolute probability gap (\texttt{mean\_inf\_train\_prob\_abs\_diff}) and peak trainer-to-rollout probability ratio (\texttt{max\_piold\_to\_inf\_prob}) exposes when subgraph mismatch trips trust-region clips~\cite{moehandbook}.
+
+Three mechanisms address sparse train-inference drift across different RL regimes:
+\begin{enumerate}
+\item \textbf{Rollout Routing Replay (\texttt{R3}~\cite{moer3}) and Batch-Invariant Kernels.} Record the compact integer tensor of top-$k$ expert indices $S^{\mathrm{roll}}_l(o_{i,t})\in\{1,\dots,E\}^k$ chosen during synchronous rollout generation ($<3\%$ rollout latency overhead), pass it to the learner, and gather current router scores strictly at $S^{\mathrm{roll}}_l(o_{i,t})$ during both forward evaluation (\texttt{REPLAY\_FORWARD}) and backward activation recomputation (\texttt{REPLAY\_BACKWARD}). On Qwen3-30B-A3B, \texttt{R3} halved train-inference KL from $1.5\times 10^{-3}$ to $7.5\times 10^{-4}$ (matching dense Qwen3-8B's $6.4\times 10^{-4}$) and eliminated GRPO crashes~\cite{moer3} (shipping in DeepSeek-V3.2~\cite{frdsa}); pairing replay with batch-invariant FlashAttention-3/4 and ordered combine kernels removes the remaining non-routing kernel numerical gap at a kernel throughput cost~\cite{moehandbook}. Note that simply freezing the router matrix $W_r$ during asynchronous RL still allows routing to drift whenever auxiliary-loss-free selection biases $b_e$ keep updating, and empirical reward gains from \texttt{R3} remain contested in strictly on-policy runs where sequence-level ratios or ratio-masking already stabilise learning~\cite{gspo,moehandbook}.
+\item \textbf{Sequence-Level Geometric Importance Ratios (\texttt{GSPO}~\cite{gspo}).} Across multi-epoch off-policy updates where $\theta$ steps away from $\theta_{\mathrm{old}}$, token-level ratios $r_{i,t}(\theta)$ fluctuate across discrete expert boundary crossings and mismatch sequence-level outcome rewards $\hat A_i$. Zheng et al.~\cite{gspo} drop routing replay in favour of \textbf{Group Sequence Policy Optimisation (\texttt{GSPO})}, replacing per-token ratios with the length-normalised geometric sequence ratio
+\[
+ s_i(\theta) = \left(\frac{\pi_\theta(o_i\mid q)}{\pi_{\theta_{\mathrm{old}}}(o_i\mid q)}\right)^{1/|o_i|}
+ = \exp\!\left(\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}\log\frac{\pi_\theta(o_{i,t}\mid q, o_{i,<t})}{\pi_{\theta_{\mathrm{old}}}(o_{i,t}\mid q, o_{i,<t})}\right)
+\]
+and clipping $s_i(\theta)$ at the whole-rollout level (often paired with masking sequences whose vLLM-to-trainer ratio exceeds a safe band~\cite{moehandbook}).
+\item \textbf{Dual-Side Quantisation Alignment for 4-Bit Rollouts (\texttt{QUADS}~\cite{quads}).} Accelerating $32{,}768$-token reasoning rollouts with 4-bit \texttt{NVFP4} (\texttt{W4A4}) against a BF16 trainer collapsed Qwen MoE RL after roughly $150$ steps: by ablating weight-only against activation-only quantisation, Zhuge et al.~\cite{quads} traced the collapse specifically to \emph{4-bit rollout activations} shifting router affinities rather than 4-bit weights (making weight-only \texttt{W4A16} rollouts the safe first choice, and \textbf{QUADS} dual-side quantisation-error alignment across actor and learner the remedy when full \texttt{NVFP4} rollouts are required).
+\item \textbf{Latent-Trajectory Credit (\texttt{RLTT}) and Exit-Gate Detachment in Looped RL.} Applying outcome-only GRPO to a recurrent-depth looped model (Section~\ref{block:looped}) credits only the final pass $R$; Williams and Tureci's \emph{Reward Latent Thought Trajectories} (\texttt{RLTT}~\cite{rltt}) distributes policy-gradient updates across all $R$ internal latent passes, lifting base-checkpoint GSM8K by $+12.0$ points when initial rollout solve rates sit near $30\%$ mixed-variance groups (while adding zero gain once mid-training already solves $77\%$ of rollouts with tiny KL movement $<0.003$~\cite{closeloop}). Crucially, \textbf{always detach exit probabilities $p_t$ from RL policy gradients}: because token log-likelihoods rise monotonically with loop pass $t$ ($\log\pi_R > \dots > \log\pi_1$), differentiating $\sum_t p_t\log\pi_t\cdot\hat A_i$ on negative-advantage rollouts ($\hat A_i < 0$) systematically shifts exit probability mass off pass $R$ onto pass $1$ (collapsing final-loop mass $p_4$ from $0.29$ to $0.03$, inflating mean response length from $521$ to $6{,}528$ tokens with $75\%$ truncation, and crashing reward from $0.69$ to $0.23$), whereas detaching $p_t$ holds $p_4\in[0.28, 0.31]$ and lifts greedy MATH-500 from $25.8$ to $74.6$~\cite{closeloop}.
+\end{enumerate}
+
+\section{On-Policy Knowledge Distillation and Cross-Tokeniser Alignment}
+
+When building high-efficiency $1\text{B}\text{ to }8\text{B}$ dense models or compact MoEs alongside a larger frontier teacher ($70\text{B}\text{ to }671\text{B}$), running full multi-thousand-step RLVR from scratch on the small student is often compute-inefficient because the small model's initial exploration distribution rarely stumbles onto 20-step Olympiad proofs (\texttt{pass@64 = 0} yields zero RLVR gradient). Conversely, standard \emph{off-policy} SFT on static teacher-generated traces $y\sim\pi_T(\cdot\mid x)$ suffers from \textbf{exposure bias}: at inference time, the first minor token deviation $y_t \sim \pi_\theta$ pushes the student into a prefix state $y_{1:t}$ absent from the teacher's static dataset, compounding errors quadratically in horizon $T$.
+
+\textbf{On-Policy Knowledge Distillation (\texttt{GKD}~\cite{gkd})} combines the state coverage of RL rollouts with the dense, zero-variance $|V|$-dimensional supervision of teacher logits:
+\begin{enumerate}
+\item Roll out trajectories $y \sim \pi_\theta(\cdot\mid x)$ online from the \emph{student} (or an annealed student-teacher mixture schedule) using fast inference engines (\texttt{vLLM} / \texttt{SGLang});
+\item Run a single parallel forward pass of the teacher $\pi_T$ over the student's generated sequence $y$, with no autoregressive teacher generation required, to obtain exact teacher conditional distributions $\pi_T(\cdot\mid x, y_{<t})$ at every visited student state; and
+\item Minimise tokenwise generalised divergence (forward KL, reverse mode-seeking KL, or skew Jensen-Shannon $D_{\mathrm{JSD}}^{(\beta)}$) between $\pi_T(\cdot\mid x, y_{<t})$ and $\pi_\theta(\cdot\mid x, y_{<t})$ with gradients flowing through $\pi_\theta$'s logits.
+\end{enumerate}
+Unlike scalar binary RLVR rewards that transmit at most $1$ bit of feedback across an entire $8{,}192$-token rollout, on-policy logit distillation provides rich dense feedback at every single token position where the student starts drifting off course, routinely matching or exceeding standalone RLVR on $1\text{B}\text{ to }14\text{B}$ models at a fraction of the rollout budget~\cite{gkd,dsr1,smolplay} and enabling iterative width/depth pruning plus cascade logit distillation from larger parent checkpoints as in Ministral~3~\cite{ministral3,mistralguide}.
+
+Finally, what if the strongest available open teacher uses a $151{,}936$-token vocabulary while your pretrained student uses a custom $65{,}536$-token or $131{,}072$-token multilingual vocabulary? Token-level KL requires identical vocabulary indices, which previously forced teams back to lossy text-only off-policy SFT. \textbf{Universal Logit Distillation and Generalised On-Policy Logit Distillation (\texttt{GOLD}~\cite{smolplay})} remove the shared-tokeniser restriction: by mapping both student and teacher token sequences onto their exact byte/character offsets in the underlying UTF-8 string, partitioning the string into minimal aligned character-boundary spans where both tokenisers cut simultaneously, and comparing aligned span probabilities (or optimal-transport / sorted top-$K$ probability mass projections inside unaligned sub-spans), \texttt{GOLD} transfers on-policy teacher distributions faithfully across arbitrary heterogeneous tokenisers, allowing base-model tokeniser design in Part~III to optimise purely for multilingual compression and hardware throughput without locking out future post-training teachers.

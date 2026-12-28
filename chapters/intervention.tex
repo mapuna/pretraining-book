@@ -1,0 +1,89 @@
+\chapter{Mechanistic Head Interventions and Run-Quality Auditing}\label{rd:patch}
+At update 25 the decoder of Section~\ref{lab} already identified both free seats correctly on every withheld example. At the end of training it gave the same answers. If you had retained only the accuracy, you might have decided to save the rest of the run.
+
+I would like to know how the answer came to depend on the pixels. The picture entered at the initial marker. We read the answer at the edition number. A feedforward operation on a single row cannot have moved the information from the marker to the edition. Attention can. This gives us a place at which to intervene. I shall compare the intermediate and final checkpoints in runs from different initial weights.
+
+For the pair of seats on the left of the aisle there are two candidate identifiers, 17 and 18. Let $y$ be the correct one and $y'$ the other. At the row containing the edition number, consider the margin
+\[
+ m=z_y-z_{y'}=\log\frac{p_y}{p_{y'}} .
+\]
+A model can increase this margin substantially without changing its preferred answer. We can also measure the change when we exchange the two pixels of one pair of seats. I keep the original target throughout the exchange. This makes the signed margin a measure of the effect of the exchange on the original answer.
+
+\section{An Intervention at the Edition Number}
+Call the original example the donor. In a second copy exchange the first two pixels, keeping the edition and both seats on the right of the aisle fixed. I run the donor through the model once. At the input of each attention output projection I save the four head vectors at the edition row. Each has twelve coordinates.
+
+Now run the changed example. Just before the first output projection, replace a specified subset of its four vectors by the saved vectors. Compute the rest of the block with this change in place. At the next projection replace the selected vectors of the second block. The unselected heads in the second block receive the result of the intervention in the first. Saving all the changed vectors in advance and pasting some of them back would remove this dependence.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small\sffamily,x=.97cm,y=1cm,>=Stealth]
+\foreach \x/\lab in {0/First block,5.9/Second block}{
+ \node at (\x+1.85,1.54) {\lab};
+ \foreach \j in {0,1,2,3}{
+   \node[draw=forgePurple,fill=forgePurple!6,minimum width=.85cm,minimum height=.6cm] at (\x+1.02*\j+.3,.82) {$h_{\j}$};
+   \node[draw=ink,fill=ink!4,minimum width=.85cm,minimum height=.6cm] at (\x+1.02*\j+.3,-.8) {$h_{\j}$};}}
+\node[anchor=east] at (-.32,.82) {Donor};
+\node[anchor=east] at (-.32,-.8) {Changed};
+\foreach \x in {.30,3.36,7.22}{\draw[->,thick,forgePurple] (\x,.48)--(\x,-.46);}
+\draw[->,thick] (3.9,-.8)--(5.65,-.8);
+\draw[->,thick] (3.9,.82)--(5.65,.82);
+\end{tikzpicture}
+\caption{One of 256 choices of vectors to replace. The horizontal arrows include projection, residual addition and the computation of the next heads. Only the edition row is shown.}
+\end{figure}
+
+The input to the edition row is identical in the two examples. The first row alone receives the image projection. Every operation after the embedding that can carry information between rows in this decoder is an attention operation. Replacing all four head outputs at the edition row in the first block therefore restores the donor's state at that row through the end of the block. The first row still differs. Replacing all four vectors again in the second block restores the final state at the edition row by the same argument. This gives a check on the intervention program. It would fail as an argument for a model that also added a pooled image vector to every row.
+
+I use only the initial marker and the edition as input to this calculation. Supplying the true left identifier in the prefix would turn the experiment into a different prediction problem. The control exchange changes the right pixels alone. As a further check, copying vectors from an identical example must leave the margin unchanged for every subset. Zhang and Nanda~\cite{rdpatch} discuss the dependence of such measurements on the choice of corruption and score.
+
+\section{An Interaction Between Blocks}
+Let $v(S)$ be the mean margin on the sixteen withheld examples after replacing the heads in $S$. Write $A$ and $B$ for the sets of heads of the first and second blocks. The following measurements use seed 314 and an exchange of the left pixels. The last column gives the change $v(A\cup B)-v(\varnothing)$ in the separate right-pixel control.
+\begin{center}\small
+\begin{tabular}{rrrrrr}\toprule
+Update & $v(\varnothing)$ & $v(A)$ & $v(B)$ & $v(A\cup B)$ & Right control\\\midrule
+1 & $-0.2581$ & 0.0322 & $-0.0066$ & 0.2416 & $-0.0089$\\
+25 & $-4.5703$ & 2.9582 & $-2.7359$ & 4.3165 & $-0.0638$\\
+100 & $-6.9256$ & 5.0230 & $-4.5157$ & 6.5611 & $-0.1589$\\\bottomrule
+\end{tabular}
+\end{center}
+At update 100 the first block alone restores $5.0230+6.9256=11.9486$ log odds units. The second alone restores $-4.5157+6.9256=2.4099$. Restoring both gives 13.4867. Their interaction on this scale is
+\[
+ v(A\cup B)-v(A)-v(B)+v(\varnothing)=-0.8718 .
+\]
+Adding the separate improvements would count some of the recovery twice. The right exchange also has a measurable effect. The two pairs of seats share a projection and the training split associates editions with particular pairs. A model that reads the left pair correctly can still use the right one in setting the odds.
+
+Suppose that replacing either of two heads alone leaves the margin unchanged, but replacing both raises it by 4. What contribution would you assign to the first head? If you replace it first, you observe zero. If you replace it after the other head, you observe 4. Even the sign of the change could depend on which other heads you had already replaced.
+
+One convention is to average the change over the orders of replacement. In the example this assigns 2 to each head. There is a useful check on any implementation. Along a particular order the successive differences cancel except for the initial and final values. Averaging preserves that sum. The allocations must therefore add up to the difference between replacing all the heads and replacing none. This check applies even when individual allocations are negative.
+
+\section{The Shapley Value of an Attention Head}
+For eight heads there are only $2^8=256$ subsets. We can afford to evaluate every subset. Consider adding heads in a uniformly random order. With $m$ heads, the probability that precisely the set $S$ precedes head $j$ is $|S|!(m-1-|S|)!/m!$. There are $|S|!$ orders before $j$ and $(m-1-|S|)!$ after it. The mean increment, known as the Shapley value~\cite{rdshap}, is therefore
+\[
+ \phi_j=\sum_{S\subseteq\{1,\ldots,m\}\setminus\{j\}}
+ \frac{v(S\cup\{j\})-v(S)}{m\binom{m-1}{|S|}}.
+\]
+For each order the increments telescope. Taking the mean over orders proves $\sum_j\phi_j=v(\{1,\ldots,m\})-v(\varnothing)$. The program checks this identity before rounding. Bit $j$ in the code denotes head $j$ with numbering starting at zero.
+\lstinputlisting[language=Python,firstline=7,lastline=16,caption={Exact Shapley Values Across All 256 Head Subsets}]{code/intervention.py}
+
+\begin{center}\small
+\begin{tabular}{rrrrr|rrrr}\toprule
+ & \multicolumn{4}{c|}{First block} & \multicolumn{4}{c}{Second block}\\
+Seed & 0 & 1 & 2 & 3 & 0 & 1 & 2 & 3\\\midrule
+314&3.47&1.56&1.94&3.56&.72&.28&1.04&.92\\
+315&.92&2.61&2.79&2.16&1.81&3.15&.94&.47\\
+316&1.98&4.19&3.65&1.84&.45&.49&.58&.30\\
+317&4.98&2.06&1.48&2.13&.81&1.15&.72&.81\\\bottomrule
+\end{tabular}
+\end{center}
+At update 100 the largest contribution lies in the second block for seed 315 and in the first for the other three seeds. Even within the first block the index changes. Permuting the heads together with their projections can preserve the function of a network. An index alone gives you no correspondence between two independently trained models.
+
+A positive $\phi_j$ measures recovery under the stated intervention. If you are considering pruning the head, measure the effect of removing it from a clean computation, then compare a short continuation with and without that head. Removing a head changes what the remaining heads can learn. The table contains no such training experiment.
+
+\section{Repeated Strings in a Longer Context}
+A related question in language pretraining is whether the model has learnt to copy the continuation of a previous occurrence. Olsson et al.~\cite{rdicl} study heads that can complete $A,B,\ldots,A$ with $B$. The experiment needs a control for the ordinary frequency of the pair. Choose two distinct continuations $B,C$ and form two prompts that differ only in the earlier occurrence. Give both the same intervening text $U$. For $s(P)=z_B(P)-z_C(P)$ measure
+\[
+ \Delta=\tfrac12\{s(A,B,U,A)-s(A,C,U,A)\}.
+\]
+A constant preference for $B$ cancels. A preference for repeating any recently seen token can still produce a positive result. Replace the final $A$ by an unrelated $D$ and subtract the corresponding contrast. Balance the frequencies of $A,D$ and vary the separation. Check all four token sequences after encoding, since a merged pair can remove one of the intended positions.
+
+Use early checkpoints to select heads and fresh strings to test them. Patch the candidate vectors from the prompt with $B$ into the prompt with $C$ at the final row. Repeat with the unrelated $D$. A change confined to the matching prefix supports a role in copying for this test. To measure the importance of the same operation to ordinary pretraining, evaluate its removal on natural passages with and without repeated prefixes, matched for length. The controlled prompts and the passages estimate different quantities.
+
+\input{chapters/quality}

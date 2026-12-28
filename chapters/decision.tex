@@ -1,0 +1,130 @@
+\chapter{Paired Batch-Size Experiments and Sequential Stopping Rules}\label{rd:batch}
+In Chapter~\ref{eng:run} we kept the batch at 192 sequences when the second node became available. Suppose you keep the eight accumulation calls of the original job instead. The fast node still supplies $8\cdot3\cdot8=192$ sequences. The other supplies $8\cdot1\cdot8=64$ more. You now take a step on 256 sequences. How much training can you afford to lose by taking fewer steps per billion targets?
+
+\section{The Allowance for Additional Targets}
+Let $N_i$ be the number of scored targets needed to reach a specified validation loss under recipe $i$. Let $r_i$ be its mean rate in scored targets per second over that run and $p_i$ the price per second. With a constant price, elapsed time is $N_i/r_i$ and cost is $p_iN_i/r_i$. Thus recipe 2 costs less precisely when
+\begin{equation}\label{rd:break}
+ \frac{N_2}{N_1}<\frac{r_2}{r_1}\frac{p_1}{p_2}.
+\end{equation}
+If the measurement of $r_i$ excludes evaluation, checkpoint writes and recovery, add their elapsed time to the bill separately. For a variable price, sum over intervals at each price.
+
+Use the two nodes for both recipes. In the example each call takes 54 ms on the slower participant at the chosen local loads. The additional 46 ms per step gives $6\cdot54+46=370$ ms at 192 sequences and $8\cdot54+46=478$ ms at 256. Every sequence supplies 2048 targets. You can reproduce the calculation with
+\begin{lstlisting}
+python3 code/placement.py --rows 192
+python3 code/placement.py --rows 256
+\end{lstlisting}
+The ratio of the two rates is
+\[
+ \frac{256\cdot2048}{0.478}\,\frac{0.370}{192\cdot2048}
+ =1.032078 .
+\]
+The prices are equal. If the larger batch needs 4\% more targets, the time ratio is $1.04/1.032078=1.00768$. The apparent saving per billion targets has disappeared. These times come from the illustrative profile of Chapter~\ref{eng:run}. We still need a way of estimating $N_2/N_1$.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=66cm,y=37cm,font=\small\sffamily]
+\begin{scope}[shift={(-.96,-.92)}]
+\fill[forgePurple!6] (.96,.92) rectangle (1.032078,1.08);
+\draw[->] (.96,.92)--(1.132,.92);
+\draw[->] (.96,.92)--(.96,1.095);
+\foreach \x in {.96,1.00,1.04,1.08,1.12}{
+ \draw (\x,.92)--++(0,-.002) node[below]{\x};}
+\foreach \y in {.95,1.00,1.05}{
+ \draw (.96,\y)--++(-.001,0) node[left]{\y};
+ \draw[ink!22] (.96,\y)--(1.12,\y);}
+\draw[ink,dashed] (.96,1)--(1.12,1);
+\draw[forgePurple,dashed] (1.032078,.92)--(1.032078,1.08);
+\draw[forgeBlue,very thick] (.96,.93016)--(1.112,1.07744);
+\fill[forgePurple] (1.032078,1) circle[radius=2pt];
+\node[anchor=east,align=right] at (1.029,1.052) {Equal cost at\\$1.032078$};
+\node at (1.04,.897) {Target count ratio $N_2/N_1$};
+\node[rotate=90] at (.943,1) {Time ratio};
+\end{scope}
+\end{tikzpicture}
+\caption{Both jobs occupy the same machines. The shaded interval gives the target counts for which the larger batch finishes first. The horizontal line marks equal time.}
+\end{figure}
+
+There is a practical difficulty in using the ratio above. You may have measured the validation loss only after every million targets. Suppose recipe 1 first qualifies at 20 million and recipe 2 at 21 million. Taking the recorded figures literally gives $21/20=1.05$. Would you decline the faster recipe?
+
+If you stop only at an inspection, those are the amounts of text you will pay for. If instead you want to forecast the cost of a run that checks more frequently, the figures are insufficient. Even for decreasing losses the crossings might have occurred just before and just after 20 million. The ratio could be as close to one as you please. At the other extreme it could approach $21/19$. Both possibilities are consistent with your log and lie on opposite sides of the break-even ratio. I would save checkpoints more frequently in this region, or evaluate them afterwards on the same examples.
+
+\section{Dependence Within a Document}
+The estimate in Chapter~\ref{systems} starts with independent examples. Let us see what happens if we count the words in the same document as separate examples. Project each token gradient onto a fixed unit vector. Suppose that $n$ independent documents each have $m$ targets. In this projection take the variance of each contribution to be $\sigma^2$ and the correlation of two distinct contributions in a document to be $\rho$.
+
+There are $nm$ diagonal terms in the variance of the sum. There are also $nm(m-1)$ ordered pairs from the same document. Dividing by $(nm)^2$ gives
+\[
+ \operatorname{Var}(\bar g)=\frac{\sigma^2}{nm}
+ [1+(m-1)\rho],\qquad
+ B_{\rm eff}=\frac{nm}{1+(m-1)\rho}.
+\]
+Here $B_{\rm eff}$ is the number of independent observations of variance $\sigma^2$ that would give the same variance of the mean. For $m=1024$ and $\rho=0.01$, each document contributes the equivalent of $1024/11.23=91.18$ independent observations in this direction. The correlation is an assumption for this example. It can change with the projection, the checkpoint and the distance between the targets.
+
+With unequal counts $m_i$, condition on those counts and retain the same covariance model. The variance becomes
+\[
+ \frac{\sigma^2}{(\sum_i m_i)^2}
+ \left[(1-\rho)\sum_i m_i+\rho\sum_i m_i^2\right].
+\]
+A long video can therefore dominate the second term. Splitting it across ranks leaves the pairs in that term intact. In a measurement, keep the video identifier with each crop. To estimate variability over videos, draw whole videos again and recompute the ratio of total loss to total valid targets. Taking a mean of the video means gives each short clip the same weight as a long one and changes the quantity being estimated.
+
+\section{A Local Prediction of Progress}
+Two gradients can have the same variance and different effects on the next loss. A displacement along a direction of large positive curvature costs more at second order. We can include this dependence in the calculation of McCandlish et al.~\cite{snoise}.
+
+Let $L$ be the population loss at $\theta$, $g$ its gradient and $H$ its Hessian. The mean gradient of $B$ independent equal-weight examples is $g+\xi$ with $\mathbb E\xi=0$ and $\mathbb E\xi\xi^\top=\Sigma/B$. Condition on the state at the start of the step and hold a symmetric positive definite preconditioner $D$ fixed. For the proposed update $s=-\eta D(g+\xi)$, Taylor's formula gives
+\[
+ L(\theta+s)-L(\theta)=g^\top s+\tfrac12s^\top Hs+R(s).
+\]
+If the Hessian is $M$-Lipschitz on each segment, $|R(s)|\le M\|s\|^3/6$. Indeed, integrate $s^\top[H(\theta+ts)-H(\theta)]s$ against $1-t$ from 0 to 1 and use $\int_0^1 t(1-t)\,dt=1/6$.
+
+The cross term in $\xi$ vanishes in expectation. Since $\xi^\top DHD\xi=\operatorname{tr}(DHD\,\xi\xi^\top)$, define
+\[
+ A=g^\top Dg,\qquad C=g^\top DHDg,\qquad
+ V=\operatorname{tr}(DHD\Sigma).
+\]
+The expected quadratic change is $-\eta A+\eta^2(C+V/B)/2$. For $A,C,V>0$ its minimising step and predicted reduction are
+\[
+ \eta_B=\frac{A}{C+V/B},\qquad
+ P_B=\frac{A^2}{2C}\frac{B}{B+V/C}.
+\]
+The batch $V/C$ attains half the limiting reduction per update in this model. At $B\gg V/C$ even a doubling of $B$ has little effect on $P_B$. This local number need not coincide with the batch at which the cost of a complete run starts increasing. If $C+V/B\le0$, the quadratic supplies no finite positive minimiser for $A>0$. Taking an arbitrarily large step would also invalidate the remainder estimate.
+
+\subsection{An Enumerated Example}
+Use $g=(1,1)^\top$, $H=\operatorname{diag}(1,9)$ and $D=\operatorname{diag}(1,1/3)$. Independently choose the two noise coordinates from $\{-2,2\}$ and $\{-4,4\}$ with equal probabilities. Then $DHD$ is the identity, $A=4/3$, $C=2$ and $V=20$. For a quadratic loss the remainder vanishes. Enumerating all four single draws and all sixteen ordered pairs gives
+\begin{center}
+\begin{tabular}{rrrr}\toprule
+$B$ & $\eta_B$ & $P_B$ & $P_B/B$\\\midrule
+1 & 0.060606 & 0.040404 & 0.040404\\
+2 & 0.111111 & 0.074074 & 0.037037\\\bottomrule
+\end{tabular}
+\end{center}
+The second update saves more loss per step and less per example. You can check both rows in \texttt{code/calculus.py}. To see the dependence on curvature, set $D$ to the identity. Then $C=10$ and $V=4+9\cdot16=148$. The scalar noise scale $\operatorname{tr}(\Sigma)/\|g\|^2=10$ has stayed fixed while the curvature estimate has moved from 10 to 14.8.
+
+\subsection{An Estimate Without the Hessian Matrix}
+Draw independent batch gradients $a,b$ of size $B$ at a frozen checkpoint. Use a third independent sample to estimate $H$. Write $u=Da$ and $v=Db$. Conditional on a fixed Hessian the two identities are
+\[
+ \mathbb E[u^\top Hv]=C,\qquad
+ \tfrac12\mathbb E[(u-v)^\top H(u-v)]=V/B.
+\]
+The first follows by independence. In the second the difference removes the mean and doubles the covariance. An independent unbiased estimate of the Hessian preserves these identities under the usual interchange of differentiation and expectation. A Hessian-vector product for a fixed vector $v$ is the gradient of $\langle\nabla L,v\rangle$. Detach $v$ before differentiating. Otherwise you also differentiate the vector used to probe the Hessian.
+
+\begin{lstlisting}[caption={A Measurement at One Checkpoint}]
+freeze parameters and the preconditioner
+for each independent triple of batches:
+    a, b = gradients of the first two losses
+    u, v = detach(D(a)), detach(D(b))
+    p = gradient of the third loss, retaining its graph
+    hv = gradient of dot(p, v), retaining the graph
+    hw = gradient of dot(p, u - v)
+    record dot(u, hv), B * dot(u - v, hw) / 2
+resample complete triples to measure uncertainty
+\end{lstlisting}
+Average each column before taking their ratio. Inspect the distribution of the first column's mean. If it includes values near zero within sampling error, report the two estimates separately. In mixed precision, repeat a few probes with wider accumulation and compare $u^\top Hv$ with $v^\top Hu$. A discrepancy large enough to alter the batch choice warrants a check of the derivative implementation.
+
+\section{A Comparison from the Same Checkpoint}
+AdamW changes its second moment using the current gradient. Clipping also depends on that gradient. Freezing $D$ in the preceding calculation removed both dependencies. Merrill et al.~\cite{rdcrit} measure the batch effect directly in language model runs and report considerable change early in training. I would use the local estimate to choose candidate batch sizes and measure the resulting learning curves.
+
+Save the optimiser, sampler, loss scaler and random states at an early checkpoint and again after the learning rate has settled. From each checkpoint take two continuations on the same ordered examples. For the first pair, change only the number of examples per update. For a second pair, give each batch size the same tuning budget. State which experiment you are reporting. A change at the inherited rate and a comparison after separate tuning answer different questions.
+
+If an old moment is multiplied by $\beta$ after $B$ targets, matching its retention after $B'$ targets requires $\beta'=\beta^{B'/B}$. With changing coefficients the weight left on the initial moment at update $t$ is $\prod_{j=1}^t\beta_j$. A bias correction derived for zero initialisation uses $1-\prod_{j=1}^t\beta_j$. Simply substituting the latest $\beta'$ into $1-(\beta')^t$ rewrites the earlier history. Even a correct adjustment cannot reconstruct the sum of squared gradients from the square of a larger batch mean.
+
+Record the first evaluation that meets the target on the same target-count grid for both runs. Retain runs that miss the target at the end of the reservation. For example, if four runs finish in 6 hours each and a fifth is still above target at 10 hours, the mean time taken to reach the target exceeds $(4\cdot6+10)/5=6.8$ hours. If your charge stops at 10 hours, report the mean capped time of 6.8 hours together with the observed completion fraction $4/5$. Dropping the fifth run would give a 6 hour estimate for a different population.
+
+\input{chapters/trial}

@@ -1,0 +1,198 @@
+\chapter{A Catalogue of Public Pretraining Corpora}\label{d:catalog}
+
+A colleague suggests adding some mathematics to the material on which you are training an English language model. She would like to know whether the model will do better on the worked problems at the end of a textbook chapter. You can get English web pages from FineWeb and mathematical text from FineMath. How much of each should you take?
+
+\section{An Experiment with Web Pages and Mathematical Text}
+
+Let us try her suggestion of replacing a tenth of the pages. Suppose, for the sake of the calculation, that an ordinary page contributes 500 predictions to the loss and a mathematics page contributes 2000. I made up these lengths; you can estimate them for your collections by running the tokeniser on a sample and counting the positions on which you intend to train.
+
+Consider a group of ten ordinary pages. The original group supplied 5000 targets. After the substitution it supplies $9(500)+2000=6500$. Of these, $2000/6500$, or about $31\%$, come from the mathematics page. If we finish the collection, we shall also have paid for more predictions. If we stop after the original number of predictions, we shall leave some of the collection unread.
+
+I would specify the experiment in terms of the share of the loss. Suppose every target has the same weight and we want a tenth of that weight to go to mathematics. For each mathematics page we need nine times as many ordinary targets as the page supplies. In our example this calls for $9(2000)/500=36$ ordinary pages. With variable lengths I would keep a running total of the targets contributed by each source. Chapter~\ref{d:mix} considers what to do when one of the sources runs out.
+
+Train a model on the original material and another from the same initial parameters on the mixture. Give both the same number of predictions, the same vocabulary and the same schedule of parameter updates, retaining a common portion of the web sample in both runs so you know which material you displaced. Before either run, put aside the evaluation problems and search both collections for copies of their solutions using the decontamination index of Section~\ref{d:copies}.
+
+What would constitute an improvement? If you give the model the textbook's solution up to the last line, it may learn to write the answer in the right notation. Your colleague wanted the answer given the problem. I would supply the problem alone and check the answers, allowing equivalent forms such as $1/2$ and $0.5$. I would also measure the loss on ordinary English pages from a common test set. A gain on mathematics accompanied by a loss on English gives her a decision to make about the intended use of the model.
+
+\section{A Record from a Distribution}
+
+Before arranging to download a collection, I try to follow a record through the program that will read it. You can do this locally with \texttt{code/examples.jsonl}. The file contains a JSON object on each line. Here is the first line.
+\lstinputlisting[firstline=1,lastline=1]{code/examples.jsonl}
+
+The identifier \texttt{A1} lets us locate the record again, while \texttt{A} in \texttt{group} tells the pipeline which records must stay together during split assignment. Leading spaces and trailing carriage-return and newline characters belong to the raw string until normalisation strips them; comparing \texttt{A1} with \texttt{B1} shows that their stripped text and small seating indicators coincide despite differing raw lines, so the loader retains a single training example (Section~\ref{d:feed}).
+
+Large public distributions usually ship as columnar Parquet shards so a reader can fetch only requested columns without parsing unused metadata. Function \texttt{fineweb} in \texttt{code/pipeline.py} (printed in full in Section~\ref{d:feed}) streams batches of 128 rows over the four columns \texttt{id}, \texttt{url}, \texttt{dump} and \texttt{text} up to a caller-supplied \texttt{limit}. Combining the crawl snapshot and record identifier gives each row a unique provenance key while using the URL as a preliminary family grouping. Because mirrors host duplicate copies at distinct URLs and derived subsets such as FineWeb-Edu draw pages from FineWeb, computing the true sampling weight of a page across a combined mixture requires tracking every subset through which that record can enter the stream.
+
+\section{Entries in the Corpus Catalogue}
+
+Each dataset heading below links directly to its primary distribution page, matching the 48 verified rows in \texttt{code/datasets.csv}. Because repository pages host multiple revisions, pin the exact commit hash, configuration, split and shard manifest before downloading, and verify licence terms, file availability and media retrieval rates for that specific snapshot.
+
+Tag labels indicate distribution structure: \emph{Files} denotes downloadable record shards, \emph{Mixture} a multi-source blend, \emph{Pointers} external media URLs requiring separate fetching, and \emph{Gated} an explicit access agreement on the host. For a quick end-to-end check before transferring terabytes, run one FineWeb Parquet shard through \texttt{code/pipeline.py} (Section~\ref{d:feed}), inspect the 100-hour training archive of LibriSpeech separately from its evaluation speakers, or view a PixMo-Docs page image alongside its question-answer pairs.
+
+\section{Web Crawls and Multi-Source Training Mixtures}
+
+\noindent\href{https://commoncrawl.org/get-started}{\textbf{Common Crawl}}\quad{\small\sffamily\color{ochre}Archive}\par\nopagebreak
+\noindent Select a specific crawl snapshot and its shard index, starting from raw \texttt{WARC} HTTP responses when benchmarking HTML extractors and from \texttt{WET} plain-text files only when holding extraction fixed.\par\medskip
+
+\noindent\href{https://dumps.wikimedia.org/}{\textbf{Wikimedia Dumps}}\quad{\small\sffamily\color{ochre}Archive}\par\nopagebreak
+\noindent Pin the Wikimedia project code and dump date, separate current article prose from talk pages and revision histories, and retain page and revision identifiers for temporal splits.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceFW/fineweb}{\textbf{FineWeb}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Curated English web text extracted from Common Crawl \texttt{WARC} archives; retain the \texttt{dump}, \texttt{id} and \texttt{url} columns alongside \texttt{text} so family grouping survives downstream filtering.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu}{\textbf{FineWeb-Edu}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Classifier-scored educational subset of FineWeb; preserve the continuous educational score so you can tighten thresholds from $3$ to $4$ during late-stage annealing without counting overlapping pages as independent documents.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceFW/fineweb-2}{\textbf{FineWeb2}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Multilingual web corpus spanning over a thousand languages with per-language heuristic tuning and cluster-aware deduplication; inspect the low-confidence tail of language-identification scores before adding secondary filters.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HPLT/HPLT3.0}{\textbf{HPLT 3.0}}\quad{\small\sffamily\color{ochre}Index}\par\nopagebreak
+\noindent Multilingual web and parallel data portal; sample uniformly across quality strata whenever shard filenames are ordered by document quality score.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/mlfoundations/dclm-baseline-1.0}{\textbf{DCLM-Baseline}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent FastText-filtered English web baseline from DataComp-LM; retain filter metadata and source URLs when comparing classifier thresholds on identical crawl snapshots.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/dolma}{\textbf{Dolma}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Multi-source English corpus combining web pages, academic papers, encyclopaedias, books and code; preserve source-component tags so domain weights remain adjustable.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/olmo-mix-1124}{\textbf{OLMo Mix 1124}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Stage-1 pretraining mixture for OLMo~2; compare published byte shares against realised token shares after applying your own tokeniser.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/dolma3_mix-6T-1025-7B}{\textbf{Dolma 3 Mix 7B}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Six-trillion-token pretraining mixture paired with the 7B OLMo~3 run; record the target model scale, curriculum stage and snapshot identifier together.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus}{\textbf{SmolLM Corpus}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Open small-model pretraining blend combining FineWeb-Edu, Cosmopedia synthetic textbooks and Python-Edu; partition educational web, code and synthetic subsets before fitting mixture weights.\par\medskip
+
+\section{Mathematics, Scientific Papers and Source Code}
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceTB/finemath}{\textbf{FineMath}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Classifier-graded mathematical web pages (\texttt{FineMath-3+} and \texttt{FineMath-4+}) emphasising step-by-step derivations; audit minus signs, superscripts and LaTeX formula delimiters after extraction.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceFW/finepdfs}{\textbf{FinePDFs}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Document text extracted from public PDFs with provenance metadata; verify links back to source pages before constructing visual document-reading benchmarks.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/peS2o}{\textbf{peS2o}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Cleaned scientific articles from Semantic Scholar Open Research Corpus; group preprint revisions with their journal versions before splitting, and measure what fraction of tokens comes from bibliography lists.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/olmOCR-mix-0225}{\textbf{olmOCR Mix}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent Paired PDF page rasters and structured Markdown transcriptions; verify multi-column reading order and preserve parent-document identifiers when cropping regions.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/bigcode/the-stack-v2}{\textbf{The Stack v2}}\quad{\small\sffamily\color{ochre}Gated}\par\nopagebreak
+\noindent Source-code corpus indexed by Software Heritage content hashes and repository metadata; honour opt-out and bulk retrieval rules, and keep forked repositories in the same data split.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/project-numina/NuminaMath-CoT}{\textbf{NuminaMath-CoT}}\quad{\small\sffamily\color{ochre}Supervised}\par\nopagebreak
+\noindent Competition and curriculum mathematics problems paired with chain-of-thought solutions; track separately from unsupervised web math for mid-training annealing, and decontaminate against GSM8K, MATH and AIME.\par\medskip
+
+\section{Multilingual and Epigraphic Writing Systems}
+
+\noindent\href{https://huggingface.co/datasets/ai4bharat/IndicCorpV2}{\textbf{IndicCorp v2}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Monolingual corpora across 24 Indian languages; store the language and script tag explicitly in shard manifests even when individual rows carry plain text alone.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/ai4bharat/sangraha}{\textbf{Sangraha}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Verified, OCR-extracted and synthetic transliterated Indic text with document identifiers; keep original sources and translated or romanised derivatives in the same split family.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/BAAI/CCI3-HQ}{\textbf{CCI3-HQ}}\quad{\small\sffamily\color{ochre}Gated}\par\nopagebreak
+\noindent Classifier-filtered high-quality Chinese pretraining corpus; record licence terms and track Simplified and Traditional character distributions separately.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/opencsg/chinese-fineweb-edu-v2}{\textbf{Chinese FineWeb Edu v2}}\quad{\small\sffamily\color{ochre}Files}\par\nopagebreak
+\noindent Educational Chinese web selection; audit formula retention and compare subject balance against unfiltered Chinese web crawls.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/ce-lery/corpus-ja-11b}{\textbf{Corpus JA 11B}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Eleven-billion-token Japanese blend spanning Wikimedia and CC100; deduplicate against standalone Wikipedia shards before combining mixtures.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/AdaMLLab/KorMix}{\textbf{KorMix}}\quad{\small\sffamily\color{ochre}Mixture}\par\nopagebreak
+\noindent Curated Korean pretraining mixture combining FineWeb2, HPLT and encyclopaedic sources; compare Unicode NFC/NFD composition before and after filtering.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/thesaurus-linguae-aegyptiae/tla-Earlier_Egyptian_original-v18-premium}{\textbf{Earlier Egyptian v18}}\quad{\small\sffamily\color{ochre}Edition}\par\nopagebreak
+\noindent Annotated Egyptian corpus with hieroglyphic encodings, transliterations and glosses from the Thesaurus Linguae Aegyptiae; preserve parent inscription identifiers across sentence splits.\par\medskip
+
+\noindent\href{https://aaew.bbaw.de/daten-veroeffentlichungen}{\textbf{TLA Data Releases}}\quad{\small\sffamily\color{ochre}Index}\par\nopagebreak
+\noindent Archival releases from the Berlin-Brandenburg Academy supplying lexical databases and sign inventories; record edition numbers and transliteration conventions.\par\medskip
+
+\noindent\href{https://www.idiap.ch/en/dataset/maya-codex}{\textbf{Maya Codex}}\quad{\small\sffamily\color{ochre}Index}\par\nopagebreak
+\noindent Reconstructed Classic Maya glyph crops and reading sequences from codex pages; partition training and evaluation sets by manuscript page or physical codex.\par\medskip
+
+\section{Images, Documents and Captions}
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceM4/OBELICS}{\textbf{OBELICS}}\quad{\small\sffamily\color{ochre}Interleaved}\par\nopagebreak
+\noindent Parallel lists of images and text with document metadata. Preserve the slot numbers and empty entries.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/pixmo-cap}{\textbf{PixMo-Cap}}\quad{\small\sffamily\color{ochre}Pointers}\par\nopagebreak
+\noindent Image URLs with captions and transcripts. Record retrieval failures and keep alternative descriptions with their image.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/pixmo-docs}{\textbf{PixMo-Docs}}\quad{\small\sffamily\color{ochre}Supervised}\par\nopagebreak
+\noindent Rendered documents, image identifiers and questions. Split by parent document or template before sampling questions.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceM4/Docmatix}{\textbf{Docmatix}}\quad{\small\sffamily\color{ochre}Supervised}\par\nopagebreak
+\noindent Document images and question-answer material. Check which pages support each answer before constructing a restricted context.\par\medskip
+
+\noindent\href{https://cocodataset.org/#download}{\textbf{COCO}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent Select matching image and annotation releases. Join by image identifier. Reserve evaluation images before using captions.\par\medskip
+
+\noindent\href{https://www.datacomp.ai/}{\textbf{DataComp}}\quad{\small\sffamily\color{ochre}Index}\par\nopagebreak
+\noindent Candidate pools, filtering experiments and evaluation. Compare filters on a fixed pool and keep a manifest of the images recovered.\par\medskip
+
+\section{Speech, Sound and Video}
+
+\noindent\href{https://www.openslr.org/12}{\textbf{LibriSpeech}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent English read speech with transcripts. Start with a named training archive. Keep the official development and test speakers out of training.\par\medskip
+
+\noindent\href{https://www.openslr.org/60}{\textbf{LibriTTS}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent Speech derived from the same source materials as LibriSpeech. Check for overlap at the book and speaker levels.\par\medskip
+
+\noindent\href{https://www.openslr.org/18}{\textbf{THCHS-30}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent Chinese recordings and transcripts. Retain the transcript convention when measuring character error.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/ai4bharat/IndicVoices}{\textbf{IndicVoices}}\quad{\small\sffamily\color{ochre}Paired}\par\nopagebreak
+\noindent Select language and split. Keep transcription status, speaker and sampling rate with the waveform.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/facebook/voxpopuli}{\textbf{VoxPopuli}}\quad{\small\sffamily\color{ochre}Speech}\par\nopagebreak
+\noindent Multilingual parliamentary speech. Check the chosen subset for transcripts before allocating a recognition loss.\par\medskip
+
+\noindent\href{https://research.google.com/audioset/download.html}{\textbf{AudioSet}}\quad{\small\sffamily\color{ochre}Pointers}\par\nopagebreak
+\noindent Video segment identifiers, time intervals, labels and a feature release. A feature vector cannot supply the original waveform.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/OpenGVLab/InternVid}{\textbf{InternVid}}\quad{\small\sffamily\color{ochre}Gated}\par\nopagebreak
+\noindent Video and text material. Check the release for the metadata and media you can acquire. Record clip times.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/HuggingFaceFV/finevideo}{\textbf{FineVideo}}\quad{\small\sffamily\color{ochre}Gated}\par\nopagebreak
+\noindent Video with structured annotations. Choose the temporal extent of the prediction before sampling frames.\par\medskip
+
+\noindent\href{https://huggingface.co/datasets/allenai/Molmo2-Cap}{\textbf{Molmo2-Cap}}\quad{\small\sffamily\color{ochre}Pointers}\par\nopagebreak
+\noindent Video identifiers, timestamps, captions and transcripts. Convert clip times to the time base of the decoded stream.\par\medskip
+
+\section{Proprietary Collections and Reported Mixtures}
+
+\noindent\href{https://arxiv.org/abs/2106.04560}{\textbf{JFT-3B}}\quad{\small\sffamily\color{ochre}Proprietary}\par\nopagebreak
+\noindent A labelled image collection used in vision scaling studies; its report documents the class hierarchy and near-duplicate exclusions.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2102.05918}{\textbf{ALIGN}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent Contrastive vision-language study over 1.8 billion noisy web image-text pairs; compare its compute efficiency against smaller filtered pools.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2103.00020}{\textbf{CLIP WIT}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent The 400-million-pair WebImageText collection behind CLIP; distinguish it from the public Wikipedia-based WIT dataset of the same acronym.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2303.08774}{\textbf{GPT-4}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent Technical report citing public and licensed pretraining data without releasing a reproducible document manifest.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2407.21783}{\textbf{Llama 3}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent Documents a 15-trillion-token multi-stage web, math, code and multilingual pipeline; re-implementing its filters on a new crawl constitutes an independent corpus experiment.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2412.19437}{\textbf{DeepSeek-V3}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent Describes a 14.8-trillion-token corpus enriched for mathematics, code and multilingual text under a 128,000-entry byte-level BPE vocabulary.\par\medskip
+
+\noindent\href{https://arxiv.org/abs/2610.26006}{\textbf{Nemotron Indic v1}}\quad{\small\sffamily\color{ochre}Report}\par\nopagebreak
+\noindent Details 2.83 trillion translated and synthetic pretraining tokens across 22 scheduled Indian languages in native and romanised scripts.\par\medskip
+
+\section{The Denominator of a Data Claim}
+
+Suppose you acquired ten million caption records and retrieved eight million images. Of the retrieved images, six million have captions in your chosen language, leaving $0.8$ of the identifiers and $0.75$ of the retrieved pairs, or $0.60$ of the original rows; if three captions refer to the same photograph, the count of distinct images is smaller still.
+
+Let $N_s$ denote candidate rows from source $s$, $r_s$ the fraction recovered and $a_s$ the fraction of recovered rows accepted. Uniform sampling of accepted rows assigns source $s$ probability
+\[
+ \frac{N_s r_s a_s}{\sum_j N_j r_j a_j}.
+\]
+Multiplying each term by its mean number of scored targets gives the corresponding share of the pooled target loss. A downloader that fails disproportionately on older archive hosts alters both the domain mixture and benchmark difficulty, so laboratories comparing filters on a shared URL list should report the intersection of recovered identifiers and re-evaluate on that intersection.
+
+For proprietary collections you may know $N_s$ while $r_s$ and $a_s$ remain undisclosed. Comparing a public corpus against such a baseline requires running your own decontamination pass against the evaluation suite, because two pools of equal size can supply markedly different counts of rare classes. Publish frequency histograms across aligned labels alongside the fraction of records with no class correspondence.

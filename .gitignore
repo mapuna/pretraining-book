@@ -1,0 +1,44 @@
+# Temporary and local files
+.*
+!.gitignore
+!.gitattributes
+*~
+*.swp
+*.tmp
+*.log
+
+# TeX output. The PDFs in glyphs are source material.
+/book.pdf
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex*
+*.toc
+*.xdv
+/build/
+/dist/
+
+# Local environments and experimental output
+__pycache__/
+*.py[cod]
+venv/
+runs/
+data/
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+*.parquet
+*.zip
+!/code/corpus-v1.zip
+*.tar*
+*.bundle
+*.pem
+*.key

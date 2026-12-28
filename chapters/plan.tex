@@ -1,0 +1,26 @@
+\section{End-to-End Run Design, Distillation Caching and Release Provenance}\label{plan}
+Let us put those budgeting principles to work on a complete, affordable multimodal study using $350\text{M}$ reference decoder A of Table~\ref{counts}, where $3.25\times10^{19}$ FLOPs buy roughly $12\text{B}$ tokens, and spending all $12\text{B}$ on one unbranched job would leave zero evidence about what the drawings contributed.
+
+\subsection{Branched Shared-Trunk Compute Allocation}
+Use the measured rate of your first pilot in place of the illustrative rate when you reserve machines. I start with a budget of $3.25\times10^{19}$ useful operations. In the following allocation a position is a slot in the decoder, including slots occupied by visual features. The first two stages use sequences of length 4096. Charge the full triangular cost even when an implementation can skip pairs across documents.
+\begin{center}\small
+\begin{tabular}{lrrr}\toprule
+Stage & Updates & Positions per update & Total positions\\\midrule
+Two text pilots, each & 1,024 & 262,144 & 268,435,456\\
+Shared text run & 24,576 & 262,144 & 6,442,450,944\\
+Each of four branches & 4,096 & 262,144 & 1,073,741,824\\\bottomrule
+\end{tabular}
+\end{center}
+The total is $11{,}274{,}289{,}152$ decoder positions. At $2.70547\times10^9$ operations per position the charge is about $3.05\times10^{19}$ operations. Roughly $2.0\times10^{18}$ remain for the additional projections, visual feature extraction and evaluation. The two pilots are independent jobs. The common checkpoint is trained once. A final branch has inherited about 6.44 billion positions and consumed another 1.07 billion. It has never seen the other branches' training updates.
+
+Before any of these jobs, group editions and near copies into connected families as in Section~\ref{d:copies}, reserving whole families for testing and auditing image legibility at target raster size.
+
+\subsection{Extraction Pilots and Four-Arm Visual Controls}
+Use the same initialisation and source mixture in both pilots, comparing plain paragraph extraction against header-prepended table serialisation at matched decoder positions (and scoring prose separately from repeated table headers). For the shared trunk, run AdamW ($\beta_1=0.9,\beta_2=0.95,\epsilon=10^{-8}$, clip $1.0$, weight decay $0.1$ on interior matrices and $0$ on embeddings and RMSNorm gains) under a WSD schedule (512-step linear warmup, constant peak LR to the branch point, and identical 1024-step linear cooldowns on each continuation), comparing four 64-sequence branches (\emph{Text}, \emph{Blank}, \emph{Paired} and batch-\emph{Shuffled} visual prefixes) backed by a 96~GiB pre-computed FP16/BF16 feature cache.
+
+\subsection{Top-$k$ Teacher Logit Caching, Privacy Clipping and Release Records}
+When distilling a stronger teacher into model A via temperature-$\tau$ KL divergence~\cite{kd},
+\[
+ (1-\lambda)(-\log q_1(y))+\lambda\tau^2\sum_i p_\tau(i)\log\frac{p_\tau(i)}{q_\tau(i)},
+\]
+storing all $65{,}536$ two-byte probabilities across $10^9$ tokens would demand $131$~TB; instead cache the top 32 probabilities alongside their exact residual tail mass $1-\sum_{i\in\text{top-32}}p_\tau(i)$ as a coarsened $(32+1)$-way distribution so tail-mass calibration is never discarded (contrasting cross-tokeniser and on-policy student rollouts~\cite{minillm,gkd,dist} developed further in Chapter~\ref{post}). Audit verbatim memorisation using synthetic canary identifiers planted at controlled multiplicities~\cite{memor}, distinguish per-example differential-privacy clipping~\cite{dp} from ordinary batch-mean gradient clipping, and archive an immutable release record linking source manifests, exclusion logs, tokeniser digests, WSD branch checkpoints and evaluation suites.

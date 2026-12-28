@@ -1,0 +1,233 @@
+\chapter{Expert Placement, Overlap Schedules and Cluster Fault Tolerance}\label{cr:placement}
+
+Suppose your eight most frequently co-selected experts fit comfortably onto a single eight-GPU node. Grouping them together lets a remote node send a token once over InfiniBand and fan it out locally across NVLink, cutting inter-node network bytes dramatically on average text. Then a burst of technical diagrams arrives, routing three times the normal share of tokens to all eight of those co-located experts simultaneously: the single node hosting them becomes a compute and ingress bottleneck while seven peer nodes sit idle waiting for the \texttt{all\_to\_all} combine to finish. Choosing an expert placement and communication schedule requires modelling network port contention, device compute skew, pipeline overlap and hardware failure rates on a common wall-clock timeline.
+
+\section{Node-Level Deduplication and Topology-Aware Expert Routing}
+
+Take the routed MoE layer of Design~N from Table~\ref{counts}: hidden width $d=8192$, intermediate expert width $f=2560$, and $k=8$ active experts chosen from $E=512$ experts per layer. Place the layer across $8$ nodes of $8$ GPUs ($64$ devices total, $8$ experts per device), dispatching $n=8192$ token rows across the group. If one token on node $0$ selects $3$ local experts, $4$ experts on node $1$, and $1$ expert on node $2$, naive per-expert unicast transmits $5$ BF16 rows ($5\times 16\text{ KiB} = 80\text{ KiB}$) out of node $0$, whereas hierarchical node-deduplicated dispatch transmits one copy to node $1$ and one copy to node $2$ ($32\text{ KiB}$ total) before fanning out over local NVLink.
+
+Formally, let $s_i$ be the source node of token $i\in\{1,\dots,n\}$, $S_i$ its $k$ selected experts, $p(e)$ the host node of expert $e$, and $h(e)$ the host GPU of expert $e$. Under node-deduplicated dispatch, the number of distinct rows traversing the inter-node fabric from node $u$ to node $v\ne u$ is
+\[
+ C_{uv}=\sum_{i:s_i=u}\mathbf 1\{v\in p(S_i)\},\qquad
+ p(S_i)=\{p(e):e\in S_i\},
+\]
+with $C_{uu}=0$, whereas the compute load on GPU $a$ counts every assigned expert without deduplication:
+\[
+ L_a=\sum_{i=1}^n\sum_{e\in S_i}\mathbf 1\{h(e)=a\}.
+\]
+At $b$ bytes per coordinate and full-duplex per-node inter-node bandwidth $B$, a single dispatch takes at least
+\[
+ t_{\mathrm{port}}=\frac{bd}{B}
+ \max\left\{\max_u\sum_v C_{uv},\ \max_v\sum_u C_{uv}\right\}.
+\]
+On the return combine $y_i = \sum_{e\in S_i} a_{ie} z_{ie}$, destination node $v$ can pre-weight and sum its local expert outputs $\sum_{e\in S_i: p(e)=v} a_{ie} z_{ie}$ into a single row along the transposed traffic matrix $C_{vu}$, with one backward-pass subtlety: computing the router gate derivative $\partial L/\partial a_{ie} = \bar y_i^\top z_{ie}$ requires the unreduced per-expert inner products on the expert owners before or during backpropagation.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\small\sffamily,
+ b/.style={draw=teal,rounded corners=2pt,fill=teal!6,minimum width=1.3cm,minimum height=.62cm}]
+\node[b] (x) at (0,0) {$x_i$};
+\node[b] (r) at (3,0) {Copy};
+\node[b] (a) at (5,1) {$F_1$};
+\node[b] (b) at (5,-1) {$F_2$};
+\node[b] (z) at (7,0) {Sum};
+\node[b] (y) at (10,0) {$y_i^{(v)}$};
+\draw[->,very thick,ochre] (x)--node[above]{send}(r);
+\draw[->] (r)--(a);
+\draw[->] (r)--(b);
+\draw[->] (a)--node[above right]{$a_{i1}$}(z);
+\draw[->] (b)--node[below right]{$a_{i2}$}(z);
+\draw[->,very thick,ochre] (z)--node[above]{return}(y);
+\draw[dashed,teal] (2.12,-1.55) rectangle (7.88,1.55);
+\node[above] at (5,1.55){Destination node $v$};
+\end{tikzpicture}
+\caption{Hierarchical inter-node dispatch and pre-summed combine for two co-located remote experts on destination node $v$. Individual expert activations remain accessible on node $v$ for backward router derivatives.}
+\end{figure}
+
+\subsection{Topology-Aware Expert Routing}
+
+DeepSeek-V3~\cite[Secs.~2.1 and 3.2.2]{ds} pairs 64-way expert parallelism across $8$ nodes with \textbf{node-limited routing}: at $50\text{ GB/s}$ effective InfiniBand vs.\ $160\text{ GB/s}$ effective NVLink forwarding ($160/50 = 3.2\times$), the router caps each token's $k=8$ selections to at most $M=4$ distinct nodes by scoring each node via the sum of its top-$k/M = 2$ expert affinities, retaining the top $4$ nodes, and selecting the $8$ highest-scoring experts inside those $4$ nodes. Notice two subtle experimental consequences:
+\begin{enumerate}
+\item Under global top-$k$ routing, permuting which physical node hosts expert $e$ is purely a systems transformation that preserves mathematical equivalence up to floating-point reduction order; under node-limited routing, changing physical expert-to-node grouping alters which experts compete inside each node's top-2 score and changes the learned function itself.
+\item Selecting nodes greedily by their top-$2$ sum is a fast approximation to the exact subset-constrained maximum $\max_{|p(S)|\le M, |S|=k} \sum_{e\in S} s_e$ (for instance, with $k=4, M=2$ and node affinities $A=(1,0.99,0.98,0)$, $B=(0.6,0.6,0.1,0.1)$, $C=(0.8,0.1,0.1,0.1)$, top-2 node sums pick $\{A,B\}$ for score $3.57$, whereas $\{A,C\}$ achieves $3.77$). You can audit the heuristic gap offline via a simple $O(HMk^2)$ dynamic program $D_v(r,m) = \max_{0\le j\le\min(r,q_v)} \{D_{v-1}(r-j, m-\mathbf 1_{\{j>0\}}) + P_v(j)\}$ over per-node prefix sums $P_v(j)$ of sorted affinities before deciding whether the routing rule sacrifices accuracy.
+\item \textbf{Dispatcher Coupling, \texttt{MoGE} Quotas and Forced-Uniform Profiling.} Note that node-limited routing saves zero inter-node traffic on average under a naive per-expert \texttt{all\_to\_all} dispatcher that still transmits one copy per remote expert; it cuts wire bytes only when paired with a node-deduplicating hierarchical dispatcher such as \texttt{DeepEP}~\cite{ds,moehandbook} (and DeepSeek-V4~\cite{frv4} and Kimi~K3~\cite{kimik3} drop the target-node cap altogether once wave-pipelined dispatchers hide the transfer). Where node-limited routing bounds destination nodes softly, Pangu~Pro~MoE's \emph{Mixture of Grouped Experts} (\texttt{MoGE}~\cite{pangupro}) partitions $E$ experts into $G$ equal device-aligned groups and constrains every token to select \emph{strictly} $k/G$ experts per group so every device group receives a deterministic count $Bk/G$ on every microbatch. Before tuning overlap on any cluster, profile one step alongside a $20$-step control run under forced uniform routing (\texttt{--moe-router-force-load-balancing}~\cite{megcoremoe,moehandbook}): because peer ranks wait inside the \texttt{all\_to\_all} collective whenever one overloaded GPU finishes its expert GEMMs late, an exposed \texttt{all\_to\_all} span in an \texttt{nsys} trace often reflects load skew rather than slow links ($40\%$ faster step time on the same 8-H100 node once routing was forced even~\cite{moehandbook}), while fusing token sort and unpermute copies (\texttt{--moe-permute-fusion}) trims permute overhead from $11.45\%$ to $7.14\%$ of the step ($-3.3\%$ step time).
+\end{enumerate}
+
+\subsection{Controlled Placement Under Balanced and Burst Workloads}
+
+To quantify the trade-off between inter-node deduplication and burst compute hotspots, partition the $512$ experts into $64$ co-selected groups $8g+j$ ($0\le g < 64$, $0\le j < 8$) and vary the spread $w\in\{1,2,4,8\}$ of nodes across which each 8-expert group is striped (\texttt{code/cluster.py}). Under the \textbf{Balanced} workload, each of the $8$ nodes emits $1{,}024$ tokens distributed uniformly ($16$ per group); under the \textbf{Burst} workload, $256$ tokens per node concentrate on groups $0\dots 7$ while the remaining $768$ distribute uniformly ($12$ per group).
+
+\lstinputlisting[language=Python,firstline=1,lastline=34,caption={Expert Ownership, Port Contention and Sequential Phase Timing}]{code/cluster.py}
+
+\begin{table}[htbp]\centering\small
+\caption{Single-Layer Routed Forward Estimates Under Balanced and Burst Traffic ($200\text{ GB/s}$ NIC, $250\text{ TFLOP/s}$ GPU)}\label{cr:routes}
+\begin{tabular}{lrrrrr}\toprule
+Workload & $w$ & Remote copies & Busiest port & Busiest GPU & Time (ms)\\\midrule
+Balanced & 1 & 7,168 & 896 & 1,024 & 0.6622\\
+ &2 &14,336&1,792&1,024&0.8090\\
+ &4 &28,672&3,584&1,024&1.1026\\
+ &8 &57,344&7,168&1,024&1.6898\\\midrule
+Burst &1 &7,168&2,464&2,816&1.8210\\
+ &2 &14,336&3,136&1,792&1.4157\\
+ &4 &28,672&4,480&1,280&1.3782\\
+ &8 &57,344&7,168&1,024&1.6898\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=2.2cm,y=2.0cm,>=Stealth,font=\small\sffamily]
+\draw[->] (0,0)--(4.6,0) node[right]{$w$};
+\draw[->] (0,0)--(0,2.27) node[above right]{Milliseconds};
+\foreach \i/\w/\b/\t in {1/1/.6622/1.8210,2/2/.8090/1.4157,3/4/1.1026/1.3782,4/8/1.6898/1.6898}{
+\node[below] at (\i,0){\w};
+\fill[teal] (\i-.3,0) rectangle (\i-.02,\b);
+\fill[ochre] (\i+.02,0) rectangle (\i+.3,\t);}
+\foreach \u in {0.5,1,1.5,2}{\draw[black!35,dotted] (0,\u)--(4.4,\u);\node[left] at (0,\u){\u};}
+\node[teal,above] at (2.55,2){Balanced};
+\node[ochre,above] at (3.65,2){Burst};
+\end{tikzpicture}
+\caption{Sequential dispatch + compute + combine duration from Table~\ref{cr:routes}. Co-locating correlated experts on one node ($w=1$) minimises network traffic under uniform demand but creates a $2.75\times$ GPU compute hotspot under burst traffic, making intermediate striping ($w=2$ or $w=4$) faster across mixed workloads.}
+\end{figure}
+
+At $w=1$ under a burst, node $0$ receives $7\times 352 = 2{,}464$ remote rows and every GPU on node $0$ executes $2{,}816$ expert rows ($1.821\text{ ms}$); striping each correlated group across $w=2$ or $w=4$ nodes trades extra inter-node copies to slash peak GPU load to $1{,}792$ or $1{,}280$ rows ($1.378\text{ ms}$ at $w=4$), winning in expected step time whenever bursts exceed $p \approx 26.6\%$ of batches. Whenever validating a faster routing or placement kernel, check full-distribution total variation $\frac12\sum_y |p_y - q_y|$ across the entire multi-layer stack rather than layerwise tolerances in isolation: Bulji{\'c}~\cite{crflex} reports on a four-layer frozen OLMoE replay that accepting Gumbel routing approximations via independent per-layer tolerance checks violates the joint four-layer tolerance in $17.71\%$ of chains.
+
+\subsection{Dropless Kernels, Capacity Dropping and Dynamic Hot-Expert Replication}
+
+When bursty domain batches push \texttt{MaxVio} above unity despite global-batch bias control, distributed runtimes choose among three overload policies:
+\begin{enumerate}
+\item \textbf{Dropless Block-Sparse and Grouped GEMMs.} Systems such as \texttt{MegaBlocks}~\cite{megablocks} and grouped CUTLASS/DeepGEMM pack irregular per-expert token counts into variable-length tile descriptors without dropping a single token, preserving exact causal forward and backward semantics at the cost of waiting for the busiest GPU ($2{,}816$ rows in Table~\ref{cr:routes}).
+\item \textbf{Capacity-Factor Truncation.} Early Switch and ST-MoE trainers~\cite{switch,stmoe} and dense-to-MoE upcycling recipes~\cite{llama3moe} cap each expert buffer at $\lceil\alpha_{\mathrm{cap}} Bk/E\rceil$ highest-probability tokens ($\alpha_{\mathrm{cap}}\in[1.0, 2.0]$), passing overflow tokens across the residual skip connection. Capping memory can permit leaner parallelism: Vavre et al.~\cite{llama3moe} raised upcycled 8-expert Llama~3 throughput on $128$ GPUs from $392$ to $463\text{ TFLOP/s/GPU}$ at $\alpha_{\mathrm{cap}}=1.0$ by eliminating tensor parallelism ($\mathrm{TP}=2\to 1$). Because offline routing traces silently skip records containing dropped assignments~\cite{moehandbook}, measure the dropped assignment fraction $1 - K_{\mathrm{kept}}/(Nk)$ directly inside the router forward pass alongside validation loss, and always revert to \emph{dropless} routing during supervised fine-tuning so tokens are never excised from instruction-response pairs.
+\item \textbf{Dynamic Hot-Expert Weight Replication (\texttt{ECHO}).} Rather than dropping overflow tokens or waiting on a single overloaded rank, Megatron-Core's dynamic hot-expert scheduler (\texttt{ECHO}~\cite{megcoremoe}) preserves exact dropless mathematics by moving weights where needed: when online assignment histograms flag a hot expert $e^*$, the runtime broadcasts $e^*$'s read-only working weights onto under-loaded peer EP GPUs, splits $e^*$'s excess token queue across those temporary replicas for forward and activation-gradient execution, and reduces partial weight gradients back to $e^*$'s home rank prior to the optimiser step.
+\end{enumerate}
+
+\section{Backward Derivative Splitting and Bidirectional DualPipe Schedules}\label{cr:schedule}
+
+In standard pipeline backpropagation through a linear layer $Y = XW$ with incoming gradient $G = \partial L/\partial Y$, running a monolithic backward module computes both
+\[
+ I = GW^\top \quad (\text{activation gradient}),
+ \qquad
+ D = X^\top G \quad (\text{weight gradient})
+\]
+before transmitting $I$ to the upstream pipeline stage. Because upstream stage $s-1$ depends exclusively on $I$ while $D$ is needed only locally at the end of the accumulation step when the optimiser updates $W$, splitting \texttt{B} into \texttt{B\_input} ($I$) and \texttt{B\_weight} ($D$) as in Zero-Bubble pipeline schedules~\cite{crzero} releases the inter-stage P2P send of $I$ immediately after $I$ finishes and lets $D$ fill idle pipeline bubble slots.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.7cm,y=.57cm,font=\small\sffamily]
+\foreach \y/\start/\lab in {0/7/Late,-4/3/Early}{
+\node[left] at (0,\y) {\lab};
+\node[left] at (0,\y-1){Link};
+\node[left] at (0,\y-2){Peer};
+\foreach \x/\w/\name in {0/3/$I$,3/4/$D$,7/1/$A$}{
+\draw[fill=teal!15] (\x,\y-.39) rectangle ++(\w,.78) node[pos=.5] {\name};}
+\draw[fill=ochre!20] (\start,\y-1.39) rectangle ++(5,.78) node[pos=.5] {$P$};
+\draw[fill=teal!15] (\start+5,\y-2.39) rectangle ++(2,.78) node[pos=.5] {$U$};}
+\draw[->] (0,-7)--(14.6,-7);
+\foreach \x in {0,3,7,8,10,12,14} \draw (\x,-6.88)--(\x,-7.12) node[below]{\x};
+\node at (7,-8.6){Microseconds};
+\end{tikzpicture}
+\caption{Overlapping P2P activation-gradient transfer $P$ ($5\,\mu\text{s}$) with local weight-gradient GEMM $D$ ($4\,\mu\text{s}$) and accumulator $A$ ($1\,\mu\text{s}$) cuts peer completion $U$ from $14\,\mu\text{s}$ to $10\,\mu\text{s}$.}\label{cr:timeline}
+\end{figure}
+
+Model any candidate overlap schedule as a directed acyclic graph over compute streams, RDMA links and CPU launch queues with earliest completion times $E(v) = t_v + \max_{u\in P(v)} E(u)$ (\texttt{code/cluster.py}).
+
+\lstinputlisting[language=Python,firstline=36,lastline=58,caption={Critical-Path DAG Timing Across Compute and Link Streams}]{code/cluster.py}
+
+Bidirectional pipeline schedules go one step further. Building on Chimera's counter-propagating stage placement~\cite{crchim}, DeepSeek-V3's \textbf{DualPipe}~\cite[Sec.~3.2.1]{ds} places reverse-ordered logical pipeline copies across $p$ device groups and pairs one forward microbatch chunk from direction A with one backward microbatch chunk from direction B simultaneously on the same GPUs: while direction A executes inter-node MoE \texttt{all\_to\_all} dispatch over InfiniBand, direction B executes Tensor Core attention or MLP GEMMs (and vice versa), completely hiding cross-node EP communication behind opposite-direction compute. Denoting forward chunk time by $F$, full backward chunk time by $B$, weight-gradient split time by $W$, and jointly overlapped \texttt{(F, B)} pair time by $J$, pipeline bubble durations across \texttt{1F1B}, \texttt{ZB1P} and \texttt{DualPipe} compare as
+\[
+ (p-1)(F+B),\qquad (p-1)(F+B-2W),\qquad
+ (p/2-1)(J+B-3W)
+\]
+(yielding $84$, $42$ and $27$ units at $p=8, F=4, B=8, W=3, J=10$), at the cost of storing $2\times$ parameter copies across the bidirectional fold and $p+1$ vs.\ $p$ activation units, plus retaining deferred $(X, G)$ buffers ($256\text{ MiB}$ per deferred $8192\times 8192$ BF16 pair) until each postponed \texttt{B\_weight} executes. When HBM cannot spare DualPipe's $2\times$ bidirectional weight footprint, standard single-direction interleaved \texttt{1F1B} schedules still hide cross-node EP collectives (\texttt{1F1B} A2A overlap~\cite{megcoremoe,moehandbook}) by running two concurrent microbatch chunks on separate compute and communication CUDA streams: chunk $b$'s inter-node \texttt{all\_to\_all} dispatch/combine executes on the RDMA stream simultaneously with chunk $a$'s local attention GEMMs or postponed expert weight-gradient (\texttt{B\_weight}) GEMMs on Tensor Cores.
+
+\section{Strong and Weak Scaling, Just-in-Time Gathers and Straggler Tails}\label{cr:scale}
+
+When evaluating cluster scaling tables, distinguish \textbf{weak scaling} $\epsilon_{\mathrm{weak}} = Q(rG, rB)/(r Q(G,B))$ (growing global batch size proportionally with GPU count $rG$ so per-GPU tokens remain constant) from \textbf{strong scaling} $\epsilon_{\mathrm{strong}} = Q(rG, B)/(r Q(G,B))$ (holding the scientifically optimal global token batch $B$ fixed as $G$ grows). In Table~\ref{cr:gtp} from Fan et al.~\cite[Table~4]{crfan} on a $2\text{T}$-parameter ($130\text{B}$-active) MoE at $T=8192$ across $12{,}288$ GB300 GPUs ($13.03\text{ model EFLOP/s}$ aggregate), weak scaling from $4{,}096$ GPUs appears to reach $1060/1079 = 98.2\%$, whereas strong scaling at fixed $12{,}288$-sequence ($100.7\text{M}$-token) global batch from $6{,}144$ to $12{,}288$ GPUs yields $1060/1156 = 91.7\%$, charging $9.1\%$ more total GPU-hours to finish in $54.5\%$ of the calendar days.
+
+\begin{table}[htbp]\centering\small
+\caption{Weak Versus Strong Scaling on an Internal 2T/130B-Active MoE~\cite[Table~4]{crfan}}\label{cr:gtp}
+\begin{tabular}{lrrr}\toprule
+Configuration & GB300 GPUs & Global sequences/step & Achieved TFLOP/s per GPU\\\midrule
+Weak-scaling baseline & 4,096 & 4,096 & 1,079\\
+Strong-scaling baseline & 6,144 & 12,288 & 1,156\\
+Target cluster endpoint & 12,288 & 12,288 & 1,060\\\bottomrule
+\end{tabular}
+\end{table}
+
+Inside large-scale sharded and generalised tensor-parallel layouts~\cite{crfan,crolmo,crmega}, issuing a single coarse \texttt{all\_gather} for an entire multi-projection block pins all gathered buffers $2S$ in HBM simultaneously, whereas scheduling each projection's \texttt{all\_gather} just-in-time at $u - g$ before first consumption $u$ halves peak transient HBM footprint from $2S$ to $S$:
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.84cm,y=.70cm,font=\small\sffamily]
+\foreach \row/\labeltext/\s/\e/\l in {0/Block A/0/2/6,1/Block B/0/2/11,3/Late A/2/3/6,4/Late B/7/8/11}{
+\node[left] at (0,-\row){\labeltext};
+\fill[ochre!72] (\s,-\row-.33) rectangle (\e,-\row+.33);
+\fill[teal!50] (\e,-\row-.33) rectangle (\l,-\row+.33);}
+\draw[thin,dashed] (3,.55)--(3,-4.55);
+\draw[thin,dashed] (8,.55)--(8,-4.55);
+\draw[->] (0,-4.85)--(11.6,-4.85);
+\foreach \i in {0,2,3,6,7,8,11}\node[below] at (\i,-4.85){\i};
+\end{tikzpicture}
+\caption{Coarse vs.\ just-in-time \texttt{all\_gather} scheduling (orange: collective in flight; green: resident unsharded tensor). Staggering gathers makes live intervals disjoint.}
+\end{figure}
+
+Watch order-statistic amplification of straggler tails as $G$ grows: if an independent host or OS jitter event delays one rank by $>20\text{ ms}$ at a barrier with probability $p = 10^{-4}$, the probability that \emph{at least one} rank stalls a synchronous step is $1 - (1 - 10^{-4})^G$, rising from $0.64\%$ at $G=64$ to $55.9\%$ at $G=8{,}192$. Log per-rank arrival timestamps at final collectives so upstream stragglers (large gap between first and last rank arrival, fast collective completion thereafter) are separated immediately from degraded network links (simultaneous arrivals, slow collective transfer).
+
+\section{Checkpoint Intervals, Distributed Snapshots and Loss-Spike Replay}\label{sys:recovery}
+
+Over $54$ days of Llama 3 $405\text{B}$ pretraining on $16{,}384$ H100 GPUs, Grattafiori et al.~\cite{llama} recorded $419$ unexpected job interruptions ($\sim 3.1$ calendar hours mean time between interruptions) alongside $47$ planned maintenance stops. Whenever a checkpoint labelled step $900$ turns out to be corrupted on restart after a crash at step $960$, forcing fallback to step $800$, the true lost work is $160$ steps, a checkpoint counts only once its restore path is verified.
+
+Under a first-order approximation where blocking saves take $c$ seconds, crashes arrive independently at mean interval $M \gg I \gg c$, and restart takes $r$ seconds, expected overhead per unit of useful work is $h(I) \simeq c/I + I/(2M) + r/M$, minimised at Young's square-root interval $I^* = \sqrt{2cM}$ ($I^* \approx 930\text{ s}$ and $7.3\%$ overhead at $c=30\text{ s}, M=14{,}400\text{ s}, r=120\text{ s}$). Asynchronous background checkpointing~\cite{stier,svcheck} shrinks the blocking GPU pause to a sub-second device-to-pinned-RAM snapshot copy (provided $12\text{ TB}$ snapshot drain over $20\text{ GB/s}$ aggregate storage finishes in $600\text{ s}$ before the next save queues behind it) and must commit atomically across all ranks:
+
+\begin{lstlisting}[language={},caption={Atomic Two-Phase Publication of a Distributed Checkpoint}]
+at a common completed update u:
+    allocate a fresh snapshot identifier k
+    freeze an isolated copy-on-write or pinned view of state(u) on each rank
+    resume training only after local buffers are isolated from optimizer mutation
+in background on each rank:
+    write immutable shard(k, rank) with parameter, moment, RNG and data-cursor state
+    await durable storage fsync/acknowledgement and report checksum + tensor ranges
+on the coordinator:
+    require all expected shard reports for generation k and update u
+    verify full coverage of the logical DTensor inventory
+    publish complete immutable manifest atomically before advancing latest pointer
+\end{lstlisting}
+
+Every snapshot must include parameter shards, FP32 masters and moments, step/token counters, dynamic loss/FP8 amax histories, RNG states, and the \emph{exact} per-domain deterministic dataloader cursor (including any buffered partial document inside a sequence packer); otherwise resumed runs silently train twice on recent shards or skip domains. When diagnosing a crash or sudden loss spike at step $810$ with checkpoints at $700$ and $800$, always test replay from $700$ through $800$ on a healthy spare node and diff the step-$800$ optimiser moments against the saved step-$800$ checkpoint: a silent hardware corruption at step $795$ already pollutes $v_{800}$ in the checkpoint, causing step $810$ to spike reproducibly on healthy replacement silicon and tricking operators into blaming software instead of the faulty node prior to step $800$.
+
+\section{Failure Audits, Renewal Theory and Production Cluster War Stories}\label{cr:failures}
+
+Distinguish gross processed tokens from \textbf{goodput}, accepted tokens along the ancestry of the final checkpoint divided by total elapsed calendar seconds. If a $30$-hour reservation spends $4$ hours in maintenance/restarts and discards $2$ hours of rolled-back updates while computing at $2\text{M}$ tokens/s during the remaining $24$ active hours, retained progress is $172.8\text{B}$ tokens ($1.6\text{M}$ tokens/s goodput, or $80\%$ effective time utilisation). Audit vendor failure tables carefully before sizing spare pools: in Llama 3's Table~5~\cite{llama}, the six GPU-attributed rows sum to $148+72+19+17+6+6 = 268$ of $419$ interruptions ($64.0\%$, vs.\ $58.7\%$ printed in the text), while just three manual triage incidents dominated human downtime.
+
+\subsection{Exact Renewal Theory for Blocking Saves and In-Memory Recovery}
+
+Dropping the $I\ll M$ approximation and allowing memoryless Poisson failures (rate $1/M$) during both the $I$-second compute window and the $c$-second save window, an interval survives $s = I+c$ seconds with probability $p = e^{-s/M}$. Integrating $\mathbb E[\min(X, s)] = \int_0^s e^{-t/M}\,dt = M(1-p)$ yields the exact renewal equation for mean elapsed time $T$ per committed interval:
+\[
+ T = M(1-p) + (1-p)(r+T)
+ \quad\Longrightarrow\quad
+ T = (M+r)\bigl(e^{(I+c)/M}-1\bigr),
+\]
+whose useful time fraction $I/T$ is maximised where $1 - I/M = e^{-(I+c)/M}$ (independent of $r$, solved via bisection and verified by Monte Carlo simulation in \texttt{code/cluster.py}).
+
+\lstinputlisting[language=Python,firstline=60,lastline=74,caption={Exact Renewal Formula and Monte Carlo Verification for Checkpoint Intervals}]{code/cluster.py}
+
+\begin{center}
+\begin{tabular}{rrrr}\toprule
+Save interval $I$ (s) & Exact mean $T$ (s) & Simulated mean (s) & Useful time fraction $I/T$\\\midrule
+300 & 336.592 & 336.691 & 0.89129\\
+900 & 968.694 & 969.061 & 0.92909\\
+1800 & 1967.629 & 1968.311 & 0.91481\\\bottomrule
+\end{tabular}
+\end{center}
+
+Observe how storage reality diverges from datasheet peaks: across $55$ days on a 63-node B200 cluster, Kang et al.~\cite[Table~12]{crkang} measured $150.8\text{ GB/s}$ average restart read throughput and $40.1\text{ GB/s}$ save burst throughput ($4.6\times$ to $6.2\times$ below the $700/250\text{ GB/s}$ storage ratings), yielding a $31$-minute median job reload time. When a software crash leaves peer GPU HBM intact, in-memory peer reconstruction systems such as Leto~\cite{crleto} rebuild the failed rank from surviving replicas $3.6\text{ to }6.5\times$ faster than cold storage reads, worth enabling whenever ongoing memory/recomputation overhead $\delta H$ stays strictly below expected saved downtime $n q a$.
+
+\subsection{Silent Numerical Faults with Finite Outputs}
+
+Not every hardware defect throws an ECC machine-check exception or \texttt{NaN}: Silent Data Corruptions (SDCs) inside ALU datapaths can produce finite perturbed gradients that permanently degrade final perplexity. Across six seeds at $350\text{M}$ parameters, Altenbernd et al.~\cite[Table~I]{crsilent} report that periodic silent fault injections degrade validation loss from $3.25$ to $3.37$, whereas step-level anomaly detection and immediate step recomputation restore $3.25$, provided rollback occurs \emph{before} the corrupted gradient updates AdamW's second moment $v_t$ (where $\beta_2=0.99$ retains $0.99^{100}\approx 36.6\%$ of a single corrupted square $100$ steps later).
+
+\subsection{Preflight Diagnostics, Storage Thrashing and the Tensor-Parallel Seed Bug}
+
+Four hard-won operational failure modes from production pretraining post-mortems and open cluster engineering guides~\cite{stasbook,fireflyer,lingflop,smolplay,smollm3,llama,moehandbook} deserve permanent slots in every cluster runbook:
+\begin{enumerate}
+\item \textbf{DCGM Preflight Suites, Node-Scaled \texttt{alltoall} Baselines and Thermal Cascades.} Before admitting any node to a reservation (and automatically in the Slurm prolog/epilog after every crash), execute NVIDIA Data Center GPU Manager readiness checks (\texttt{dcgmi diag -r 1 --fail-early}, reserving longer \texttt{-r 3} stress suites for maintenance windows~\cite{engDCGM,moehandbook}) followed by \texttt{nccl-tests} / \texttt{rccl-tests} sweeps. For MoE jobs, never rely on \texttt{all\_reduce\_perf} alone: Tazi et al.~\cite{moehandbook} document a two-node H100 pair sustaining $398.5\text{ GB/s}$ on \texttt{all\_reduce} while delivering only $39.8\text{ GB/s}$ (against a $77.1\text{ GB/s}$ baseline) on $8\text{ GiB}$ \texttt{alltoall\_perf}. Accept allocations only above $90\%$ of a \emph{node-count-specific} \texttt{alltoall\_perf} baseline ($77.1\to 39.3\to 30.9\text{ GB/s}$ across $2, 4$ and $8$ EFA nodes as inter-node traffic share grows) and enable periodic in-run EP \texttt{all\_to\_all} probes (\texttt{--gpu-sniff-test-interval}). Whenever all nodes pass liveness checks yet collective throughput plunges mid-run, inspect per-GPU SM clocks and \texttt{CLOCK\_THROTTLE\_REASONS}: a single GPU with degraded TIM paste or a blocked liquid coldplate throttling from $1.98\text{ GHz}$ to $1.1\text{ GHz}$ finishes $45\%$ late and stalls $1{,}023$ peers at every barrier without throwing an error.
+\item \textbf{Shared Storage Cache Thrashing, Local NVMe Staging and Hot-Spare Failover.} Benchmarking a parallel filesystem (Weka, Lustre, FSx) on a $100\text{ GB}$ synthetic file with GPUDirect Storage (\texttt{gdsio}) often reports pristine throughput because the test payload sits entirely inside distributed RAM/metadata caches. Once a multi-trillion-token run streams a $24\text{ TB}$ tokenised corpus concurrently across hundreds of ranks, random shard seeks thrash the shared filesystem cache and trigger periodic multi-minute dataloader freezes across the entire cluster~\cite{smolplay}. Eliminate shared-storage jitter on the critical path by striping local node NVMe drives into RAID-0 \texttt{/scratch} arrays, syncing active dataset shards onto local NVMe via parallel \texttt{fpsync} before or ahead of each training stage, writing asynchronous checkpoints to local NVMe first before trickling to object/shared storage, and keeping $2\text{ to }5\%$ \textbf{hot-spare nodes} pre-allocated in Slurm so an automated health watchdog can \texttt{scontrol} cordon a faulty node and relaunch on a pre-staged hot spare in under five minutes without waking an engineer at 03:00.
+\item \textbf{The Identical Tensor-Parallel RNG-Seed Bug.} The most insidious bugs in distributed pretraining are silent symmetry bugs where loss decreases smoothly and gradients are finite. During SmolLM3 development~\cite{smolplay,smollm3}, a $3\text{B}$ ablation trained over $1\text{T}$ tokens mysteriously underperformed a smaller $1.7\text{B}$ baseline despite healthy loss and grad-norm curves. Investigation revealed that tensor-parallel weight initialisation had seeded every TP shard with the global \texttt{seed} rather than \texttt{seed + tp\_rank}. When all $q$ column shards $A_1 = \dots = A_q$ (and row shards $B_1 = \dots = B_q$) start identical and receive identical replicated inputs $X$, their forward activations and backward gradients remain identical forever by symmetry, collapsing the effective rank of a width-$d$ layer to $d/q$ (rank $8$ instead of rank $32$ for $q=4$, proved deterministically in \texttt{code/frontier\_checks.py}) and wasting $(1 - 1/q)$ of the model's parameter capacity. Always assert distinct parameter digests across TP and EP shards (\texttt{hash(param\_shard[rank=0]) != hash(param\_shard[rank=1])}) while asserting identical digests across pure DP replicas at step zero.
+\item \textbf{Silent TCP Socket Fallback on RDMA and EFA Fabrics.} When launching multi-node EP jobs inside containerised cloud environments (AWS EFA Libfabric or RoCEv2), putting container libraries ahead of EFA/OFED userspace paths on \texttt{LD\_LIBRARY\_PATH}, passing a filesystem path instead of plugin name \texttt{NCCL\_NET\_PLUGIN=ofi}, or failing to exclude link-local virtual interfaces (\texttt{NCCL\_SOCKET\_IFNAME='\^{}lo,docker0,veth\_def\_agent'}) causes NCCL to fall back silently to TCP sockets (or refuse bootstrap), passing numerical checks while slowing EP16 \texttt{all\_to\_all} steps by $25\times$ ($1.7$ vs.\ $42.0\text{ TFLOP/s}$~\cite{moehandbook}). Parse rank-zero \texttt{NCCL\_DEBUG=INFO} startup lines automatically, asserting \texttt{Using network IB} or \texttt{Using network Libfabric} and aborting immediately on \texttt{Using network Socket}.
+\end{enumerate}

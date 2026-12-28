@@ -1,0 +1,384 @@
+\chapter{Cross-Modal Transfer Controls and Gradient-Conflict Geometry}\label{vr:controls}
+
+Suppose a new edition of the city guide replaces a drawing of a bus with a photograph taken at the railway station. Can a model trained on the drawings read the bus number in the photograph? I would also like to know whether training with drawings of the routes helps a passenger who can send the model only a written question about where to change buses.
+
+The first comparison changes the image supplied at evaluation. The second changes the information supplied during training. We need separate controls for them. A model can use a drawing to answer a question and forget everything about the drawing when you remove it. It can also learn from many maps that two routes meet at the station and use that information when you ask for directions.
+
+\section{The Effect of Removing the Image During Training and Evaluation}
+
+Fix the number and position of the image vectors in each training example. Train one model with the real vectors and another with a fixed vector repeated in their place. Denote their checkpoints by $R$ and $B$. For the same evaluation page, let $\ell_{i,j}$ be the mean loss on the bus number with checkpoint $i$ and visual input $j$, where $j$ is real ($r$) or blank ($b$). A positive difference $\ell_{R,b}-\ell_{R,r}$ measures the penalty for removing the image from a trained model. If that model never encountered a blank image, some of the penalty may be due to the unfamiliar input.
+
+The difference $\ell_{B,b}-\ell_{R,b}$ gives the effect of the training intervention under a blank input. The observed difference when each model receives its usual input decomposes exactly as
+\[
+ \ell_{B,b}-\ell_{R,r}
+ =(\ell_{B,b}-\ell_{R,b})+(\ell_{R,b}-\ell_{R,r}).
+\]
+Both terms involve the same unfamiliar cell with opposite signs. An experimental design that never measures this cell can estimate the sum. It cannot estimate either term separately.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small,>=Stealth,
+ c/.style={draw=ink,rounded corners,minimum width=30mm,minimum height=10mm}]
+\node[c,fill=teal!10] (bb) at (0,0) {$\ell_{B,b}=1.2$};
+\node[c] (br) at (6,0) {$\ell_{B,r}=1.5$};
+\node[c] (rb) at (0,-2.4) {$\ell_{R,b}=1.4$};
+\node[c,fill=teal!10] (rr) at (6,-2.4) {$\ell_{R,r}=0.7$};
+\node at (0,1){Blank at test};
+\node at (6,1){Real at test};
+\node[left=2mm of bb] {Blank in training};
+\node[left=2mm of rb] {Real in training};
+\draw[->,thick,ochre] (bb)--node[right]{cost $0.2$}(rb);
+\draw[->,thick,teal] (rb)--node[above]{saving $0.7$}(rr);
+\end{tikzpicture}
+\caption{An illustrative difference of 0.5 nats per target. The training intervention costs 0.2 nats on blank inputs, even though the real images subsequently save 0.7. The upper right cell tests sensitivity to an unexpected input.}
+\end{figure}
+
+It is worth doing the subtraction along the other side of the rectangle. Giving the model trained on blanks a real image raises its loss from 1.2 to 1.5. At this same input, changing the training procedure lowers the loss from 1.5 to 0.7. We again obtain a saving of $-0.3+0.8=0.5$. Would you now attribute a saving of 0.8 to training with pictures? At a blank input we obtained a cost of 0.2 for the same change.
+
+The difference between the effects, $0.8-(-0.2)=1.0$ nat, is an \emph{interaction}. To tell me what I stand to gain by changing the training procedure you have to tell me what inputs I can expect after deployment. If a proportion $q$ of comparable pages arrive with drawings and the rest with blanks, the expected saving in this example is $0.8q-0.2(1-q)=q-0.2$. Below $q=0.2$ I would prefer the model trained with blanks on this criterion. The calculation assumes that the same sorts of pages occur with and without drawings. If only the difficult pages have drawings, estimate the effects on those pages separately.
+
+In this example I would include blank images with a small, declared probability in the real branch. Choose their locations independently of the answer. This gives the model experience of a missing image at the cost of reducing its visual exposure. I would also test the original text-only sequences of ordinary prose, with no positions reserved for pictures. Performance on these sequences estimates transfer to a distribution familiar to both models. A blank image still reveals its size, position and often the type of page on which it occurred.
+
+Wu et al.\ \cite{vrwu}, Sections 2 and 3, compare continuous image embeddings with content-free padding under joint training from scratch. They separate loss on ordinary text from loss on text in illustrated examples. In their Figure 5a the relative differences in the first quantity, at matched allocations of model size and compute, range from $-0.095\%$ to $+0.128\%$. The real images reduce the second quantity throughout the compute range in Figure 3. The authors use smoothed training losses for this analysis. They count activated non-embedding parameters and charge for all input positions, including the visual ones, even though only text receives prediction targets. Their comparison holds the visual slots in the sequence. You would need a further run filling those slots with useful prose to estimate the opportunity cost of reserving them.
+
+\section{The Location of Lost Information}
+
+Suppose the photographed route numbers fail. Freeze the trained model and measure what you can read from each stage. Fix crops from document families withheld from every training branch. Train a small classifier, called a probe, to predict one digit from a specified spatial region using the features at that stage. Compare the original vision encoder, its trained version, the output of the connector and successive language layers. When the sequence contains the answer, extract features before the first answer token. In an encoder with unrestricted attention, omit the answer from the input entirely.
+
+Select the layer on validation data. To see why this matters, imagine that every layer has identical population accuracy. If each layer's measured accuracy has random error with mean zero, the largest measurement has expected value at least as large as any one measurement. The error of this selection grows particularly troublesome when you compare a single reference layer with a choice among 80 candidate layers. Give the reference encoder its own layer search or declare that the comparison is with its deployed output.
+
+Endo et al.\ \cite{vrendo}, Figure 1 and Appendix C.2, compare visual probes with each model's own encoder before multimodal training. Across the four models they study, segmentation and semantic correspondence improve at some stage, while monocular depth often deteriorates. Their Molmo2 analysis also checks spatial downsampling at the projector. If the projection merges four adjacent positions, compare its output with a reference that combines the same four input vectors. One useful baseline concatenates those four vectors in the same spatial order and trains a projection of the same output width with the same digit labels. This estimates what a supervised reduction could preserve under that dimension constraint. It gets information unavailable during unsupervised reduction, so label the baseline accordingly.
+
+A second test can locate a dependency that a probe misses. Construct two otherwise identical pages on which one digit differs. At a chosen layer substitute the states of the changed digit from the second page into the first and resume computation. Let $z_d$ be the logit of digit $d$ at the answer position. If $a$ and $b$ are the original and replacement digits, measure the change in $z_b-z_a$. Include a substitution of equally many unchanged positions at the same distance from the answer. If the intervention has no effect, check whether the answer query already read the digit at an earlier layer. Replacing a late state cannot erase information already copied elsewhere. If the change is large, repeat the test with the two pages reversed to detect a preference for one digit regardless of the donor.
+
+\section{Order, Concentration and Cumulative Exposure}
+
+The Kimi comparison in Section~\ref{mscale} holds cumulative visual exposure fixed. In Figure~11 of Han et al.~\cite{vrhan}, the entire run is one trillion positions and the joint stage allocates half of its positions to vision. Starting that stage after 800 billion language positions leaves 100 billion visual positions, against 500 billion when joint training begins immediately. Their later start therefore supplies a fifth of the visual exposure. Figure 12 addresses a different comparison by permuting separate stages with a fixed overall allocation. These two experiments need different control runs.
+
+Let $p_s$ be the fraction assigned to vision during update $s$ and let $B_s$ count the input positions in that update. To equalise exposure, match $\sum_s B_sp_s$; to equalise the multiset of concentrations as well, permute a fixed multiset of pairs $(B_s,p_s)$ across four equal pilot intervals:
+\begin{center}
+\begin{tabular}{lrrrrr}\toprule
+& First & Second & Third & Fourth & Mean\\\midrule
+Uniform & .25 & .25 & .25 & .25 & .25\\
+Early & .50 & .50 & 0 & 0 & .25\\
+Late & 0 & 0 & .50 & .50 & .25\\
+Separated & .50 & 0 & .50 & 0 & .25\\
+Middle & 0 & .50 & .50 & 0 & .25\\\bottomrule
+\end{tabular}
+\end{center}
+Construct a stream of text blocks and a stream of illustrated blocks. Each schedule consumes both streams in order. Label positions within illustrated blocks remain fixed. The four nonuniform schedules differ only in when the same blocks meet. Compare Early with Late to estimate order dependence, and Separated with Early to test whether an intervening text interval affects retention at a common total exposure. This last comparison also changes the time since the last image. Comparing Separated with Middle keeps the last visual interval fixed.
+
+A learning rate decay adds a further difference. With a common batch size and mean gradient per modality, ordinary gradient descent gives visual coefficients $\eta_s p_s$. A final interval at one tenth the learning rate contributes one tenth the nominal weight for the same fraction. For a first experiment keep the learning rate fixed over the four intervals, then give all branches the same cooldown and measure them both before and after it. Repeat the winning pair with the intended production schedule. Even matching $\sum_s\eta_s p_s$ leaves the gradients themselves dependent on update order; the next section analyses a tractable model in which the capacity frontier and gradient-projection dynamics can be solved in closed form.
+
+\section{Exact Capacity Frontiers and Gradient-Conflict Projections}\label{vr:interference}
+
+If two tasks have gradients of opposite signs in a shared parameter, should you project away the conflicting component? When a shared bottleneck forces an unavoidable Pareto trade-off between two losses, gradient surgery alters where along the frontier the model lands rather than creating free capacity.
+
+\subsection{Closed-Form Pareto Frontiers Under a Shared Linear Bottleneck}
+
+Let us calculate which pairs of errors a shared representation can attain. Let $x=(x_1,x_2)^\top$ take the four possible pairs of signs with equal probability. Think of the signs as independent attributes of a bus, such as its length and the height of its windows. The two tasks predict real-valued attributes
+\[
+ y_T=u^\top x,\qquad y_V=v^\top x,\qquad
+ u=(1,0)^\top,\quad v=(\rho,\sqrt{1-\rho^2})^\top,
+ \quad 0\le\rho\le1.
+\]
+For instance, at $\rho=0$ the text task asks for the side and the visual task asks for the size. If the shared representation passes on the side alone, even a perfectly trained predictor of size knows only that either sign is equally likely. Its best squared error prediction is zero. At $\rho=1$ the tasks ask for the same attribute and the same representation suffices for both.
+
+To check the intermediate cases, multiply out $xx^\top$. Each diagonal entry is the square of a sign and equals one. The other entries are $x_1x_2$, which take the values 1 and $-1$ equally often. Hence the average matrix is the identity. For example, the mean product of the targets is $u^\top\mathbb E[xx^\top]v=u^\top v=\rho$.
+
+The targets have variance one and correlation $\rho$ since $\mathbb E[xx^\top]=I$. I use $T$ and $V$ to recall the text and visual tasks. Both tasks see the same two input coordinates. This experiment isolates the cost of sharing a representation once those coordinates have been supplied. It contains no learned image encoder.
+
+The representation is a single scalar $z=w^\top x$, with $w=(\cos\theta,\sin\theta)^\top$. Each task predicts its target using its own multiple of $z$. The restriction is linearity. A nonlinear decoder could distinguish all four inputs from a generic scalar projection. For a unit target direction $q$ the mean squared error with coefficient $a$ is
+\[
+ \mathbb E[(q^\top x-az)^2]=1-2a q^\top w+a^2
+ =(a-q^\top w)^2+1-(q^\top w)^2.
+\]
+Refit the output coefficient exactly at every step. The remaining losses are
+\[
+ L_T=\sin^2\theta,\qquad L_V=\sin^2(\theta-\phi),
+ \qquad \phi=\arccos\rho.
+\]
+A two-coordinate representation with independent linear readouts can have zero loss on both tasks. This gives a control for the assumption that sharing costs capacity.
+
+\begin{proposition}\label{vr:opt}
+For every $0\le p\le1$ and every $0\le\rho\le1$, the minimum of $(1-p)L_T+pL_V$ over the one-coordinate representations is
+\[
+ \frac{1-\sqrt{1-4p(1-p)(1-\rho^2)}}2.
+\]
+\end{proposition}
+\begin{proof}
+Put $M=(1-p)uu^\top+pvv^\top$. The loss equals $1-w^\top M w$. Expand the unit vector $w$ in an orthonormal eigenbasis of $M$. Then $w^\top M w$ is a weighted average of its two eigenvalues with weights given by the squared coefficients. The larger eigenvalue is attainable by choosing its eigenvector. Since $\operatorname{tr} M=1$ and $\det M=p(1-p)(1-\rho^2)$, the larger root of the characteristic polynomial is
+$(1+\sqrt{1-4p(1-p)(1-\rho^2)})/2$. Subtraction gives the result.
+\end{proof}
+
+At $\rho=0$ the optimal direction jumps from $u$ to $v$ as $p$ crosses $1/2$. At $p=1/2$ every angle is optimal in this case. For $\rho=0.2$ the direction changes continuously but the individual losses remain sensitive to the mixture. The two calculations in the listing below evaluate the four examples directly and diagonalise the $2\times 2$ target gram matrix in the proof:
+\lstinputlisting[language=Python,firstline=1,lastline=27,caption={A Shared Scalar and Two Linear Readouts}]{code/visualresearch.py}
+\begin{center}
+\begin{tabular}{rrrr}\toprule
+$p$ & $L_T$ & $L_V$ & Weighted minimum\\\midrule
+0.4 & 0.08571 & 0.77143 & 0.36000\\
+0.5 & 0.40000 & 0.40000 & 0.40000\\
+0.6 & 0.77143 & 0.08571 & 0.36000\\\bottomrule
+\end{tabular}
+\end{center}
+The weighted minimum is lower in the first row than in the second. The objectives differ. If the intended evaluation gives equal weight to both tasks, the first row costs $(0.08571+0.77143)/2=0.42857$, against 0.40000 in the second.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=7.1cm,y=5.3cm,>=Stealth,font=\small]
+\draw[->] (0,0)--(1.1,0) node[right] {$L_T$};
+\draw[->] (0,0)--(0,1.1) node[above] {$L_V$};
+\foreach \v in {0.2,0.4,0.6,0.8,1.0}{
+\draw (\v,0)--++(0,-.015) node[below]{\v};
+\draw (0,\v)--++(-.012,0) node[left]{\v};}
+\draw[ink!60,dashed] (0,.8)--(.8,0);
+\draw[thick,teal,domain=0:78.463,samples=90]
+ plot ({sin(\x)^2},{sin(\x-78.463)^2});
+\foreach \x/\y/\p in {.085714/.771429/.4,.4/.4/.5,.771429/.085714/.6}{
+ \fill[teal] (\x,\y) circle(2pt);
+ \node[above right] at (\x,\y) {$p=\p$};}
+\fill[ochre] (.25,.560294) circle(2.2pt);
+\draw[ochre,->] (.52,.82) node[right]{Initial point}--(.271,.577);
+\end{tikzpicture}
+\caption{Attainable pairs with $\rho=0.2$ and $0\le\theta\le\phi$. Each point on the arc trades a decrease in one loss for an increase in the other. The dashed line is $L_T+L_V=0.8$.}
+\end{figure}
+
+\subsection{PCGrad Projections Versus Schedule Order}
+
+Inside that arc $g_T=\sin(2\theta)>0$ and $g_V=\sin(2(\theta-\phi))<0$, so the scalar gradient cosine is $-1$ everywhere in the interior, both away from and at the equal-weight optimum.
+
+For a pair of gradients $a,b$ with $a^\top b<0$, the projection used in PCGrad \cite{vrpc} subtracts from $a$ its component along $b$,
+\[
+ a'=a-\frac{a^\top b}{b^\top b}b .
+\]
+The second gradient can similarly be projected against the original first one. In one dimension both projections are zero. The following experiment applies this rule to the only shared parameter, $\theta$. Each step first fits both output coefficients exactly. Starting at $\theta=\pi/6$ with $\rho=0.2$, ordinary equal-weight descent should move toward $\phi/2$. Projecting both gradients leaves the starting angle unchanged.
+
+\lstinputlisting[language=Python,firstline=29,caption={Finite Differences, Schedule Reversal and Projected Gradients}]{code/visualresearch.py}
+Run \texttt{python3 code/visualresearch.py} from the book directory. One update evaluates both tasks on the complete population. The weights change the objective at that step. They play the role of fractions in a batch with negligible sampling error. The step size is 0.1. Early uses 0.8 for 50 steps followed by 0.2 for 50 steps. Alternate changes the weight at every step. Both reverse schedules read the respective sequences backwards. Every run uses total visual weight 50.
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Schedule & $L_T$ & $L_V$ & Equal-weight loss\\\midrule
+Uniform & 0.39731 & 0.40269 & 0.40000\\
+Early & 0.00459 & 0.92929 & 0.46694\\
+Late & 0.92929 & 0.00459 & 0.46694\\
+Alternate & 0.36635 & 0.43413 & 0.40024\\
+Reverse alternate & 0.42288 & 0.37734 & 0.40011\\
+Uniform with projection & 0.25000 & 0.56029 & 0.40515\\\bottomrule
+\end{tabular}
+\end{center}
+The two long blocks almost exchange the individual losses. Their means agree to five decimals. If the product requires $L_T<0.1$, the early schedule qualifies and the late one fails. If it requires both errors below 0.42, only the ordinary uniform run qualifies among these rows. Projection protects the text result achieved at initialisation at the expense of the visual target.
+
+\subsection{Second-Order Step Commutators and Checkpoint Perturbation Audits}
+
+For differentiable losses $A$ and $B$, write $a=\nabla A(\theta)$ and $b=\nabla B(\theta)$. Consider applying one step on each task with common step size $\eta$. With bounded third derivatives locally, the result of $A$ followed by $B$ is
+\[
+ \theta_{AB}=\theta-\eta(a+b)+\eta^2 H_B a+O(\eta^3),
+\]
+where $H_B$ is the Hessian of $B$ at $\theta$. This follows by expanding $\nabla B(\theta-\eta a)$ to first order. Reversing the steps changes the second-order term to $\eta^2H_A b$. The gradients alone do not determine the order effect. Momentum adds state that can also depend on order.
+
+A more direct measurement is possible at a saved checkpoint. Fix a held-out evaluation set $V_j$ for each task. Copy the optimiser and all model state. On one copy perform a proposed training step on modality $i$, obtaining weights $\theta_i$. On another perform a specified reference step, obtaining $\theta_0$. Compute
+\[
+ D_{ij}=L(\theta_i;V_j)-L(\theta_0;V_j).
+\]
+A positive number is an extra cost on task $j$ under the proposed intervention. For a replacement experiment let the reference use ordinary text and let the proposed step replace a fixed fraction of those positions with the visual examples. If the reference applies a zero gradient with AdamW it can still change the weights. Use a completely frozen checkpoint to measure absolute change.
+
+\begin{lstlisting}[caption={A Paired Update Experiment}]
+save parameters, buffers, moments, counters and random states
+prepare the reference batch and its proposed replacement
+for each arm:
+    restore the complete starting state
+    run the ordinary training step, including clipping
+    save the resulting parameters and inference buffers
+    evaluate on the same held-out items with fixed random draws
+subtract matching losses item by item
+repeat at several locations in training with fresh paired batches
+\end{lstlisting}
+For a diffusion validation set pair the sampled times and noises as well as the images. If a single step gives differences comparable to rounding noise, measure a block of training steps and report its length. Do not divide a long continuation into supposedly independent observations by reading the loss after each update.
+
+Jiang et al.\ \cite{vraudit} tested conflict measures in a controlled environment covering 63 configurations and 372 measured checkpoints. In their audit no directional measure attained both an absolute rank correlation of at least 0.3 with the eventual trade-off and an interval excluding zero. Their result concerns prediction of later performance in that environment. I would validate $D_{ij}$ on separate continuations too. A useful diagnostic should predict the result of switching the recipe at a checkpoint whose outcome was unavailable when you chose the diagnostic.
+
+\chapter{Unified Image-in-Decoder Blocks and Modality Expert Routing}\label{vr:blocks}
+
+Suppose you can spend 256 decoder positions on a drawing. A discrete model can predict 256 successive codes. A diffusion model can process 256 noisy vectors in parallel at one noise level. The two representations consume the same number of positions in a training sequence. At generation time one model repeatedly extends the sequence while the other repeatedly revises an entire block. Choosing between them requires two separate accounts of the work.
+
+\section{A Published Interaction Between Architecture and Mask}
+
+Consider the following four measurements from Table 5 of Transfusion \cite{mtrans}, version 1. The transformer has 0.76B parameters in the paper's size convention, and each patch covers two by two latent sites. Within the image, a causal query sees the patches up to and including itself. A bidirectional query sees all the noisy patches. Both versions retain causality across successive blocks.
+
+\begin{center}
+\begin{tabular}{llrr}\toprule
+Image interface & Within-image attention & FID & C4 perplexity\\\midrule
+Linear & Causal & 61.3 & 10.4\\
+Linear & Bidirectional & 20.3 & 10.4\\
+U-Net & Causal & 16.8 & 10.3\\
+U-Net & Bidirectional & 16.7 & 10.3\\\bottomrule
+\end{tabular}
+\end{center}
+
+Fr\'echet Inception Distance (FID) compares the distribution of generated images with a reference collection in a fixed feature space \cite{vrfid}. Lower is better. On this scale the estimated benefit of exposing the whole image is $61.3-20.3=41.0$ for the linear interface and $16.8-16.7=0.1$ for the U-Net. The difference between those changes is 40.9. Averaging the two benefits would discard the information you need in order to choose a mask for a particular interface.
+
+The linear map processes each patch in isolation. With causal attention the first site can use the instruction and its own noisy value, but no evidence from any other site. A U-Net combines neighbouring locations at different spatial scales and in this implementation also includes bidirectional attention. An early output can therefore depend on a later patch even under the causal transformer mask. The intervention in the second pair removes a route between locations while retaining other routes. No uncertainty estimate for the 0.1 difference follows from the rounded scores.
+
+I would test that mechanism directly. Freeze the preceding text, the noise level and all but the last patch of the noisy input. Differentiate one channel of the first predicted patch with respect to that last input. With a pointwise interface and a strictly causal transformer, this derivative must vanish. In the U-Net case test multiple locations and multiple channels. A nonzero derivative demonstrates a dependency. A measured zero on one coordinate can be an accidental cancellation.
+
+\section{The Distribution and Its Condition}
+
+To compare collections of drawings, run a fixed image network on every drawing and retain a vector from the same layer each time. A coordinate of the mean vector tells you the average response of a feature. An entry of the covariance matrix tells you how the deviations of a pair of features from their means vary together. You can compute both quantities after discarding the instructions that accompanied the drawings. This last observation limits what we can hope to establish with the Fr\'echet Inception Distance (FID).
+
+For features with means $\mu_r,\mu_g$ and covariance matrices $C_r,C_g$ in real and generated collections, the Gaussian approximation used for FID gives
+\[
+ \|\mu_r-\mu_g\|^2+
+ \operatorname{tr}\!\left(C_r+C_g-
+ 2(C_r^{1/2}C_gC_r^{1/2})^{1/2}\right).
+\]
+Here each square root of a positive semidefinite matrix acts on the eigenvalues in an orthonormal eigenbasis. In one dimension this reduces to $(\mu_r-\mu_g)^2+(\sigma_r-\sigma_g)^2$. The first term compares locations and the second compares standard deviations. When estimating the score, keep the feature extractor, resizing rule, reference split and number of generated images fixed. An empirical covariance of rank at most $n-1$ from $n$ samples can be singular in a high-dimensional feature space.
+
+Suppose the generator outputs the correct set of 100 drawings, but you accidentally permute the drawings across 100 prompts with distinct identifiers. The two empirical feature distributions still agree exactly. A cyclic permutation by one makes every identifier wrong. To test the conditional law, give matched prompts differing in a single bus number, sample with paired initial noise and transcribe the number in each result. Require both the requested change and preservation of the untouched part of the drawing. An evaluation of preservation alone would accept making no change.
+
+Table 3 of Transfusion reports FID 16.8 and 29.6 for its 7B comparison with a Chameleon-style baseline at 0.5 trillion training positions. The ratio $16.8/29.6$ compares scores at that allocation. The paper's much smaller quantity 0.029 estimates a ratio of training operations at a common score. It comes from fitted scaling curves, with exclusions for poor generations described in Section 4.2. If $\log F=a-b\log C$, the predicted compute at score $F_0$ is $\exp((a-\log F_0)/b)$. A small error in a shallow slope is amplified by the inversion. I would require the raw points around $F_0$ and repeat the fit with and without the exclusions before using that ratio to reduce a reservation.
+
+\section{The Cost of Training and Sampling}
+
+Let $s$ be the number of preceding text positions, $m$ the number of image positions and $d$ the combined query width per layer. Ignore delimiters. A causal image block adds $ms+m(m+1)/2$ query-key pairs to the text. Full within-image attention adds $ms+m^2$. The difference $m(m-1)/2$ is independent of the prefix length. Only the relative cost depends on $s$. At $s=2048$, $m=256$, the counts are 557,184 and 589,824. The full square costs about 5.86 percent more pairs, although the image-only term nearly doubles.
+
+The earlier text can be cached at sampling time if its hidden states never depend on the image or on a changing time embedding. For ordinary incremental decoding, once the prefix is prepared, an image of $m$ codes requires about $m$ evaluations of a new position. In diffusion, $K$ denoiser evaluations of a full square cost $Km$ position evaluations and $K(ms+m^2)$ pairs. With $K=20$ and $m=256$ there are 5,120 position evaluations. The 256 causal predictions have a sequential dependency. The 256 sites within each denoising step can run together. For this reason the latency comparison requires timings at both matrix shapes and at the intended batch size.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.58cm,y=.67cm,font=\small,>=Stealth]
+\foreach \i in {0,...,3}{
+ \fill[ink!10] (0,-\i) rectangle (3.9,-\i+.8);
+ \fill[ink!10] (11,-\i) rectangle (14.9,-\i+.8);
+ \foreach \j in {0,...,\i} {
+  \fill[teal!35] (4+\j,-\i) rectangle (4.9+\j,-\i+.8);}
+ \fill[teal] (4+\i,-\i) rectangle (4.9+\i,-\i+.8);
+ \foreach \j in {0,...,3}{
+  \fill[ochre!80] (15+\j,-\i) rectangle (15.9+\j,-\i+.8);}
+}
+\draw[->] (-.6,.8)--node[left]{step}(-.6,-3);
+\node at (4,1.55){Causal decoding};
+\node at (15,1.55){Denoising};
+\node at (1.95,-3.65){prefix};
+\node at (12.95,-3.65){prefix};
+\end{tikzpicture}
+\caption{Four image sites. A dark cell requires a new position evaluation. Earlier causal sites in light green can be cached. Every orange site changes at every denoising step.}
+\end{figure}
+
+Count the forward work of an ordinary attention layer at roughly $4d$ operations per pair, two products and two accumulations per coordinate. Add the projections and the image interface separately. Where sampling combines conditional and unconditional predictions for guidance, charge for both evaluations even when they run in one batch. A second pass may share unchanged computations. Determine which states can be reused by comparing the logits or predicted velocities with and without the cache at several noise levels.
+
+\section{The Cost of a Smaller Grid}
+
+The U-Net rows of Table 6 in Transfusion report FID 16.7 with 256 patches and 16.1 with 16 patches. The corresponding C4 perplexities are 10.3 and 11.4. The linear interface changes from 20.3 to 43.5 in FID over the same reduction. The number of images that fit in a fixed patch allowance changes by a factor of sixteen. The authors identify additional image exposure as a possible explanation for the U-Net result.
+
+For a new run keep a ledger of distinct source images, crop realizations and noise draws per crop. At a fixed set of 16 million image positions, a 256-patch interface fits 62,500 images. A 16-patch one fits a million. Run the short interface twice. In one run use a million unique images. In the other reuse the same 62,500 images sixteen times, drawing new noise each time. Compare these with a third run on the short interface using each of the 62,500 images once. This separates the value of more original images at equal slot count from the value of more noise draws at fixed original content. For the latter comparison the extra operations are part of the intervention.
+
+The two-dimensional grid imposes a further restriction in the guide experiment. A bus number often occupies a narrow horizontal strip. Reducing both grid dimensions by four can map different identifiers into essentially the same small region of the latent space. Transcribe the output of the image codec on a matched set of identifiers before repeating the decoder sweep. An accurate count of generated buses per page can coexist with zero correct route numbers.
+
+\section{Self-Generated Visual Conditioning and Cache Refresh}
+
+Now suppose the guide continues for a paragraph after the drawing. During training you supply the reference drawing and supervise the following paragraph, whereas at generation time the paragraph conditions on a drawing sampled by the model itself. Repeating an erroneously drawn bus number faithfully and silently reverting to the prompt number are distinct behaviours confounded by reference-paragraph perplexity.
+
+Let $A$ be the identifier specified by the prompt, $B$ the identifier legible in the generated drawing and $C$ the one emitted in the paragraph. Construct the prompt so that exactly one identifier is admissible. Mark illegible or missing identifiers as failures and tabulate them separately. On the subset with a legible drawing, record
+\[
+ p=P(B=A),\quad q=P(C=A\mid B=A),\quad
+ r=P(C=A\mid B\ne A).
+\]
+The probability of a paragraph that agrees with the prompt is $pq+(1-p)r$. The probability that the drawing and paragraph both satisfy the prompt is $pq$. In 100 legible drawings suppose 80 carry the requested number. Of these, 76 have a matching paragraph. Among the remaining 20 drawings, suppose 18 paragraphs use the requested number. The paragraph score is 94 percent, yet only 76 percent of the documents agree throughout. The 18 apparent recoveries are precisely the documents in which a reader could board the wrong bus by following the drawing.
+
+To isolate the continuation model, replace each generated drawing by a clean reference drawing, keeping the prompt fixed. Repeat with a controlled edit of one printed digit. A model following the prompt irrespective of the drawing will score well in the first condition. For the second condition ask it to report the disagreement and name both identifiers. This requires using both observations.
+
+After the final denoising step, recompute image keys and values on the finalised clean latent before generating subsequent text, verifying next-token logit agreement against a fresh full-document forward pass.
+
+\section{Modality Data Budgets and Dedicated Expert Pools}\label{vr:allocation}
+
+In a request to draw a bus with a specified number, the text instruction and the generated pixels belong to the same sequence; when routing tokens across modality-specialised experts, routing by sequence-level task and routing by per-token modality role assign the prompt words to different expert pools.
+
+\subsection{Simplex Substitution Slopes Across Understanding and Generation}
+
+Write $L$ for ordinary language examples, $U$ for predicting text given an image, and $G$ for generating an image from text. Let $p_L,p_U,p_G$ be their fractions of the total decoder positions. There are only two free fractions because their sum is one. If you move five percentage points from $G$ to $U$, you measure a substitution. To estimate the effect of additional $U$ alone, keep $L$ and $G$ counts fixed and pay for a longer run.
+
+I would keep the endpoints of the substitution in my laboratory notes. Denote the expected loss by $f(p_L,p_U,p_G)$. On replacing a fraction $h$ of generation positions by positions used for reading, the measured slope is
+\[
+ \frac{f(p_L,p_U+h,p_G-h)-f(p_L,p_U,p_G)}{h}.
+\]
+For a differentiable extension of $f$ the limit is $\partial_U f-\partial_G f$. If your colleague paid for the extra reading examples by dropping ordinary prose, she measured $\partial_U f-\partial_L f$. Your measurements can have opposite signs even when both experiments are exact. Ask which examples the next run can afford to give up before using either slope.
+
+In Table 1 of Han et al.\ \cite{vrhan}, version 1, each run in the mixture sweep uses a trillion positions. At a fixed language fraction of 70 percent consider the following rows. OCR measures reading, GenEval measures adherence of generated images to specified content and the last column is the diffusion loss. The numerical scales differ across columns.
+\begin{center}
+\begin{tabular}{rrrrrr}\toprule
+$U$ (\%) & $G$ (\%) & Text perplexity & OCR & GenEval & Diffusion loss\\\midrule
+5 & 25 & 15.67 & 23.9 & 0.204 & 0.2823\\
+15 & 15 & 15.68 & 25.2 & 0.219 & 0.2996\\
+20 & 10 & 15.65 & 26.3 & 0.221 & 0.2934\\
+25 & 5 & 15.68 & 25.8 & 0.237 & 0.2868\\\bottomrule
+\end{tabular}
+\end{center}
+If the contractual requirement were an OCR score of at least 26 on this suite, only the third row shown would qualify. If it were instead a GenEval score above 0.23, only the fourth would qualify. Selecting the smallest diffusion loss would choose the first row. Those thresholds are examples. The reported estimates lack the replications needed to decide whether a 0.5 point OCR difference is reproducible. For the guides I would replicate the last two configurations on the same held-out pages and estimate error by document family before choosing between them.
+
+The two directions of a pair need not even use the same corpus. A terse catalogue entry can still be enough to identify a drawing among candidates. A precise description for redrawing it has to include its geometry. Tong et al.\ \cite{mtongue}, Section 4.2, compare web captions, recaptions and a separate collection of images. Their Figure 7 motivates selecting data separately for the two conditional directions. To test that decision I would hold the set of images fixed initially and vary the caption used for $U$ and the caption used for $G$ independently. Swapping both captions at once confounds the two effects. To keep the number of positions fixed with captions of unequal length, construct matched length strata or explicitly measure the resulting difference in image count.
+
+\subsection{Diminishing Returns Under Repeated Audiovisual Passes}
+
+Adding speech to the guides introduces a fourth modality where repeating a fixed recording with fresh masks differs from adding new speakers or new transcripts.
+
+Khandelwal et al.\ \cite{vrmix} fit mixtures of text, vision and audio using 268 experiments with models from 457M to 8.3B parameters. In Figure 2, at 100 billion total positions, repeating five billion non-text positions five times falls short of roughly fifteen billion distinct ones. The study uses its own representations, sources and loss averages. The result supplies a comparison to run for your own codec. A fixed limit of two epochs would conflate a measured decline in marginal benefit with a rule about all corpora.
+
+For example, represent the effective exposure from $D$ original positions and $r$ passes, for integer $r\ge1$, by
+\[
+ E(D,r)=D\sum_{i=0}^{r-1}\gamma^i
+       =D\frac{1-\gamma^r}{1-\gamma},\qquad 0<\gamma<1 .
+\]
+This is a model for a pilot, with a constant fraction $\gamma$ retained from one marginal benefit to the next. A fourth pass adds $D\gamma^3$ effective positions. It costs the full $D$ positions of computation. With $\gamma=0.5$, five passes on five billion originals give 9.6875 billion effective positions. The limit is ten billion. If measured loss rises with repetition while all other resources are held fixed, the monotone formula misses the deterioration.
+
+A fit can appear accurate across many sizes if all runs hold the repetition factor fixed. In a term $B E^{-\beta}$ the multiplier $[(1-\gamma^r)/(1-\gamma)]^{-\beta}$ can then be absorbed into $B$. You cannot identify $\gamma$ separately from this term. Include both a sweep over the unique pool at fixed presentations and a sweep over presentations at fixed unique pool. Reserve a continuation from a text checkpoint for the final test. Section 6 of Khandelwal et al.\ includes two such continuations and a larger model outside the fit. For a new model test the errors on each of the separate objectives. When two losses have equal baselines and weights, a two percent overestimate on one can cancel a two percent underestimate on the other in a pooled score.
+
+\subsection{Task-Level Versus Token-Role Expert Routing}
+
+A shared expert receives every position, whereas a routed expert receives only router-selected positions. In Section~6.1 of Tong et al.~\cite{mtongue}, each configuration below stores 256 experts and activates 16 per token:
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Always selected & Candidates & Routed choices & GenEval\\\midrule
+None & 256 & 16 & 0.360\\
+One global & 255 & 15 & 0.364\\
+One of two by modality & 254 & 15 & 0.367\\\bottomrule
+\end{tabular}
+\end{center}
+The last design stores one always-selected expert for text and a distinct one for vision, with only the relevant one active. Its reported diffusion loss and that of the global design both round to 0.483. The GenEval difference of 0.003 in Table 2 would require an uncertainty estimate before I would use it to justify modifying a routing kernel.
+
+Ji et al.~\cite{vrji}, Section~5.2, split the routed pool itself in a model initialised from a dense language checkpoint, comparing sequence-task routing against token-role routing:
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[font=\small,>=Stealth,x=1.65cm,y=1cm]
+\foreach \x/\labeltext in {0/Draw,1/bus,2/36,3/$z_1$,4/$z_2$,5/$z_3$}{
+\node at (\x,1) {\labeltext};
+\fill[ochre!30] (\x-.46,.24) rectangle ++(.92,.52);
+\node at (\x,.5) {G};
+\ifnum\x<3
+\fill[teal!20] (\x-.46,-.46) rectangle ++(.92,.52);
+\node at (\x,-.2) {U};
+\else
+\fill[ochre!30] (\x-.46,-.46) rectangle ++(.92,.52);
+\node at (\x,-.2) {G};
+\fi}
+\node[left] at (-.58,.5){By task};
+\node[left] at (-.58,-.2){By role};
+\end{tikzpicture}
+\caption{A request to draw bus 36. The three latent positions are generation targets. Only the assignment of the instruction changes. Each position also visits the common expert.}
+\end{figure}
+
+In the last-five-layer comparison of their Table 2, task routing gives 53.6 on GQA and 0.66 on GenEval. Role routing gives 51.1 and 0.67 respectively. Moving the latter to all 28 layers changes the two scores to 53.4 and 0.74. Comparing that last row directly with the five-layer task design would change the routing rule and the number of layers with experts. To test how depth affects the choice you would need the missing all-layer task run with the same initialisation and budget.
+
+\subsection{Dense-to-Sparse Upcycling Initialisation and Pool Overflow Checks}
+
+Suppose an original dense FFN computes $F(x)$. Copying its weights into every expert while halving each final output projection (with normalised routed weights $\sum_{j\in S(x)}w_j=1$) preserves the exact forward function $F_{\rm new}(x)=\tfrac12 F(x)+\sum_{j\in S(x)}w_j\tfrac12 F(x)=F(x)$ at step zero~\cite{vrji}, while zeroing the initial task gradient with respect to router logits until symmetry breaks.
+
+Let $B=8192$ positions reach a layer, 6,144 assigned to understanding and 2,048 to generation. Each position uses two routed experts in its own pool of four. Uniform routing within each pool gives mean loads of 3,072 and 1,024 assignments per expert respectively. The global mean is 2,048. If you allocate every expert $1.25$ times the global mean, the understanding pool has only $4(2560)=10{,}240$ slots for 12,288 assignments. At least 2,048 assignments overflow even with perfect balancing inside each pool.
+
+\begin{lstlisting}[caption={Capacity Check Before Dispatch}]
+for pool in pools:
+    need = choices[pool] * count_positions(pool)
+    available = sum(capacity[e] for e in experts[pool])
+    record(max(0, need - available))
+    count assignments for each expert before dropping any
+    record the excess above each individual capacity
+\end{lstlisting}
+The first excess is unavoidable under the pool partition. The difference between the sum of individual excesses and that lower bound measures additional loss from assignment imbalance. If the first dominates, change the partition, provide elastic capacity or change which examples share a dispatch. If the second dominates, examine routing. Increasing a balancing penalty inside a pool cannot create missing slots.
+
+A final check connects this calculation to the schedule-order experiment in Chapter~\ref{vr:controls}: compare offered and accepted visual rows at every update so pool-capacity drops never masquerade as curriculum effects.

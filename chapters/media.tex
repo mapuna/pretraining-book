@@ -1,0 +1,397 @@
+\chapter{Visual Encoders, Document Connectors and Multimodal Generation}\label{media}
+
+Take a photograph of a railway departure board and write \emph{Passengers waiting for the train} beneath it. A second photograph taken five minutes later may carry the same caption even though the platform number has changed from 2 to 4. If you intend the model to read the platform number, your training objective must make that visual distinction affect the loss. Let us trace how pixel patches, vision-language connectors and discrete or continuous generative heads preserve or discard that evidence.
+
+\section{Patch Projections, Resolution Resizing and Self-Supervision}
+
+Let an RGB image have height $H$, width $W$ and three colour channels, with both spatial dimensions divisible by patch size $p$. Extracting disjoint $p\times p$ squares in row-major order flattens each square into a row vector $x\in\mathbb R^{3p^2}$ and projects it via $xE+b$ with $E\in\mathbb R^{3p^2\times d_v}$, equivalent to a strided $p\times p$ convolution; a Vision Transformer (ViT)~\cite{mvit} processes the resulting patch sequence alongside two-dimensional positional coordinates.
+
+A $224\times448$ photograph and $p=16$ give $14\times28=392$ vectors. The input to the projection has width 768. If $d_v=768$, the matrix has 589,824 entries, independent of the resolution. At twice the linear resolution the sequence has 1,568 vectors. Projection work quadruples and the number of pairs in full self-attention increases sixteenfold. An implementation which avoids storing the attention matrix still has to evaluate its entries for exact dense attention.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.60cm,y=.60cm,font=\small]
+\fill[ink!7] (0,0) rectangle (8,4);
+\node[font=\ttfamily\bfseries\large] at (4,2) {EXPRESS \ \ 4};
+\draw[teal,step=.60cm] (0,0) grid (8,4);
+\draw[ochre,very thick] (6,1) rectangle (7,2);
+\draw[->,thick] (7.1,1.5) -- (10,1.5);
+\draw[fill=ochre!20] (10,.3) rectangle (11,2.7);
+\foreach \y in {.7,1.1,1.5,1.9,2.3} \draw (10,\y)--(11,\y);
+\draw[->] (11.25,1.5)--node[above] {$E$}(14,1.5);
+\draw[fill=teal!15] (14,1) rectangle (18,2);
+\foreach \x in {15,16,17} \draw (\x,1)--(\x,2);
+\node at (4,-.7) {patch grid};
+\node at (10.5,-.7) {$3p^2$};
+\node at (16,-.7) {$d_v$};
+\end{tikzpicture}
+\caption{A patch can cut across a digit. Attention can combine evidence across the boundary if the patch projection retains the strokes.}
+\end{figure}
+
+The resizing operation precedes these calculations. Suppose the original width is 3,584 pixels and the digit has an eight-pixel stroke. At width 448 an ideal geometric rescaling leaves one pixel across the stroke. At 224 it leaves half a pixel. Antialiasing then mixes the stroke with the background. Before changing the network, save the resized images of the examples on which it fails. Inspect a crop at the resolution at which the encoder received it.
+
+A learned table with one vector per patch location can be reshaped into a grid and interpolated to new dimensions. A second option rotates pairs of query and key coordinates using separate frequencies for the row and column. For a rotation $R(a)$ through angle $a$, the dot product $(R(a)q)^\top R(b)k=q^\top R(b-a)k$ depends on the angle difference. Applying this identity on disjoint channel pairs gives separate relative displacements along the two axes. A flat index alone assigns displacement one both to adjacent patches in a row and to the last patch of one row and the first of the next.
+
+\subsection{Masked Autoencoders Versus Contrastive Image-Text Alignment}
+
+Suppose you possess photographs without captions. Hide a uniformly sampled set $M$ of patches, pass only the surviving unmasked patches through the encoder (cutting self-attention pairs sixteenfold when $75\%$ of 392 patches are masked), and reconstruct missing pixels in a lightweight decoder by minimising
+\[
+  L_{\rm rec}=\frac{1}{3p^2|M|}\sum_{i\in M}\|\hat x_i-x_i\|_2^2,
+\]
+as in the masked autoencoder of He et al.~\cite{mmae}. Because $\mathbb E[(X-a)^2\mid Y]=\operatorname{Var}(X\mid Y)+(\mathbb E[X\mid Y]-a)^2$, squared pixel error averages over unpredictable fine digits; always probe frozen patch representations on held-out character crops before assuming pixel reconstruction preserves legibility.
+
+\subsection{Symmetric Softmax and Pairwise Sigmoid Contrastive Losses}
+
+Lay the photographs on a table and detach their captions. To match each photograph against $B$ candidate captions in a batch, project pooled image and text vectors to common unit vectors $u_i,v_j$, form scaled cosine logits $s_{ij}=\exp(a)u_i^\top v_j$, and normalise across rows and down columns as in CLIP~\cite{mclip}: The loss is
+\[
+ L=-\frac{1}{2B}\sum_i
+ \left(\log\frac{e^{s_{ii}}}{\sum_j e^{s_{ij}}}
+       +\log\frac{e^{s_{ii}}}{\sum_j e^{s_{ji}}}\right).
+\]
+For one row, differentiating $-s_{ii}+\log\sum_j e^{s_{ij}}$ with respect to $s_{ij}$ gives $p_{ij}-\mathbf 1_{i=j}$, where $p$ is the row softmax. In particular a second equally good caption attracts a positive derivative when it appears off the diagonal. Gradient descent tries to reduce that score.
+
+If two descriptions are identical after tokenisation and the text encoder is deterministic, their scores coincide in every row, bounding positive index probability by $1/2$ and row loss below by $\log 2$. Assigning each image an acceptable positive set $P_i$ and replacing the numerator with $\sum_{j\in P_i}e^{s_{ij}}$ rewards placing mass anywhere in $P_i$ (whereas averaging individual positive log-losses penalises uneven allocation across paraphrases):
+
+\begin{lstlisting}[language=Python]
+import torch
+
+def paired_loss(scores, matches):
+    def one_way(s, m):
+        if not m.any(dim=1).all():
+            raise ValueError("query without a match")
+        all_mass = torch.logsumexp(s, dim=1)
+        keep = s.masked_fill(~m, -torch.inf)
+        good_mass = torch.logsumexp(keep, dim=1)
+        return (all_mass - good_mass).mean()
+
+    s = scores.float()
+    return (one_way(s, matches) +
+            one_way(s.T, matches.T)) / 2
+\end{lstlisting}
+
+For a square matrix of zeros and diagonal matches the result must be $\log B$. With all entries marked as matches it must be zero. Permute the columns of both arguments together and check that the loss stays fixed. This last test catches an implementation that silently assumes the original row order after a distributed gather.
+
+\subsection{Decoupled Sigmoid Negatives and Distributed Ring Exchanges}
+
+SigLIP~\cite{msig} replaces row-wide softmax normalisation with independent binary logistic classification on every pair $(i,j)$, using $y_{ij}\in\{-1,1\}$ and learnable bias $b$:
+\[
+ L_{\rm pair}=\frac1B\sum_{i,j}
+ \log(1+\exp(-y_{ij}(s_{ij}+b))).
+\]
+There are $B$ positives and $B(B-1)$ negatives under diagonal matching. To see why the bias matters, put all scores at zero. The derivative with respect to $b$ is $B\sigma(b)-1$, with $\sigma$ the logistic function. A stationary constant prediction for $B>1$ therefore requires $b=-\log(B-1)$. If each image sees only 63 negatives on a device, the corresponding count is 63 even when the optimiser averages gradients over 1,024 such devices.
+
+Each term can be evaluated when its two embeddings meet. You can rotate text blocks among devices and add contributions without obtaining a global normalisation constant. Exhaustive pairing still costs $B^2$ dot products. To recover the gradients of the exhaustive objective, the communication in the backward pass must return each text vector's derivatives from every device that used it. Test a tiny distributed run against a single matrix calculation, comparing both encoders' gradients before the optimiser step. Detaching remote embeddings can leave the reported loss unchanged while altering the update.
+
+A pooled representation trained this way may retrieve the board without locating the digit. SigLIP 2 \cite{msig2} combines pair supervision with captioning, self-distillation and masked prediction, among other changes. To decide whether the extra losses help your application, keep the evaluation crops fixed. Plot retrieval of the correct board and transcription of its individual rows against training cost. Selection by the former alone gives you no estimate of the latter.
+\section{Document Provenance, Connectors and Conditional Decoders}\label{mfusion}
+
+A passenger photographs the departure board and asks for the platform of the express. Because the answer resides in one row among many that generic web alt-text omits, conditional multimodal pretraining preserves the interleaved sequence of images, questions and replies in document order.
+
+\subsection{Connected Media Graphs and Boilerplate Logo Pruning}
+
+In a web page the figure of interest may occur between a paragraph describing the route and another announcing a change. A scraper that pairs each image with its nearest string may choose the photographer's credit. OBELICS \cite{mobe} preserves interleaved images and text in documents. DataComp \cite{mdc} addresses a complementary experimental problem by giving researchers a common pool of image and text pairs and a training protocol for comparing selection rules. The unit you retain determines the experiments you can conduct later.
+
+I would store a document identifier, an ordered list of typed spans and a separate table of media objects. A span refers to a byte interval in the text or an object identifier and a crop. The object table records the source, permitted uses, date of acquisition, decoder version, dimensions, orientation and a digest of the bytes. Preserve the transformation from source coordinates to the decoded view. For example, a box $[x_0,x_1)$ in a width-$W$ image becomes $[W-x_1,W-x_0)$ after horizontal reflection. With printed words, the reflection also changes the task. A label-preserving augmentation for classifying a locomotive can invalidate transcription.
+
+Identical files share a digest. Recompression changes it. To find related photographs, form candidate groups using a perceptual representation, then verify candidates with the kind of match you mean to exclude. Two crops of the same timetable can share an evaluation answer despite little overlap in background. Conversely, consecutive photographs with different digits may look almost identical. Group those photographs for the split and preserve the contrasting observations inside the training group. Collapsing them to one example would discard the very distinction you want to teach.
+
+\begin{lstlisting}[caption={Pseudocode for a Document Split}]
+for document in permitted_documents:
+    for asset in document.assets:
+        join(document.id, asset.id)
+        for candidate in near_neighbors(asset):
+            if verified_shared_content(asset, candidate):
+                join(asset.id, candidate.id)
+for component in connected_components():
+    if component.touches_reserved_evaluation:
+        reserve(component)
+    else:
+        assign_together(component, split_seed)
+\end{lstlisting}
+
+Here \texttt{join} merges the sets containing its two arguments. A common site logo can connect a million otherwise independent pages. Remove boilerplate spans from the training records and from the graph before computing components. Inspect the largest components with their edges. If a site template contains answer text, removing only its edges reintroduces the overlap. Recompute the split after changing the parsing rule.
+
+Filter scores create another dependency. A captioner that writes \emph{platform 2} for every blurry board can supply millions of consistent but incorrect targets. Tag machine-written spans with the generator version, retain the original text and sample disagreements for human review. If you accept examples using a text and image similarity threshold, estimate retention and transcription error separately for each script and for each range of font sizes. A global score can select for the languages its encoder already understands.
+
+\subsection{Pointwise Projections, Query Resamplers and Gated Cross-Attention}
+
+Passing width-768 visual patch vectors into a width-1024 language decoder requires a trainable \emph{connector} aligning both dimension and coordinate basis. Freezing both vision encoder and language decoder still trains the connector provided gradients propagate backwards through the frozen decoder blocks without detaching its input embeddings. Pointwise linear ($d_v d$ weights) and two-layer MLP connectors~\cite{mllava} preserve patch token count $n$, whereas BLIP-2 query transformers~\cite{mblip} cross-attend $m<n$ learnt query vectors against patch keys and values $Z=\operatorname{softmax}_{\rm row}(QK^\top/\sqrt{d_k})U$ to cap visual sequence length, and Flamingo~\cite{mflam} injects gated cross-attention $h'=h+\tanh(g)A(h,V)$ initialised at $g=0$ (never zero both $g$ and $A$'s output matrix simultaneously, or both derivatives vanish at step zero):
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,>=Stealth,
+ b/.style={draw=ink,rounded corners=2pt,minimum height=7mm,inner xsep=5pt},
+ v/.style={b,fill=teal!12}]
+\node[v] (x) at (0,2) {patches};
+\node[v] (p) at (3,2) {projection};
+\node[b] (l) at (7,2) {image and text sequence};
+\draw[->] (x)--(p);
+\draw[->] (p)--(l);
+\node[v] (y) at (0,0) {patches};
+\node[v] (r) at (3,0) {resampler};
+\node[b] (a) at (7,0) {cross-attention};
+\node[b] (t) at (7,-1.3) {text states};
+\draw[->] (y)--(r);
+\draw[->] (r)--node[above] {$K,U$}(a);
+\draw[->] (t)--node[right] {$Q$}(a);
+\end{tikzpicture}
+\caption{Two ways of conditioning a decoder. In the upper design every image position participates in the decoder sequence. In the lower one text states read a separate visual memory at selected layers.}
+\end{figure}
+
+Flamingo~\cite{mflam} combines a visual resampler with cross-attention inside the language backbone; always verify nonzero step-one gradients on both the scalar gate $g$ and projection weights.
+
+\subsection{Packed Multimodal Target Masking and Aspect-Preserving Tiling}
+
+Take the input sequence
+\[
+  (b,\,v_1,\,v_2,\,q,\,r,\,e),
+\]
+where $b$ starts the document, the $v_i$ are image vectors, $q$ abbreviates the question, $r$ the answer and $e$ the terminator. In an answer-only example with one token each for $q$ and $r$, the logit at $q$ predicts $r$ and the one at $r$ predicts $e$. The image vectors have no discrete labels. The gradient from the logit at $q$ can still reach both vectors through attention. If you freeze the language model and train the connector, retain that derivative through the frozen operations.
+
+For pretraining on continuous prose interleaved with images I would also supervise ordinary text, including the question where one occurs. This changes the distribution the model learns. Here is a minimal implementation for batched, right-padded sequences. Each real document in a row has a distinct nonnegative identifier. The caller sets \texttt{target} true only at valid text targets, placing a legal class index at each such position.
+
+\begin{lstlisting}[language=Python]
+import torch.nn.functional as F
+
+def conditional_sum(logits, ids, doc, target):
+    same = doc[:, 1:] == doc[:, :-1]
+    use = same & (doc[:, 1:] >= 0) & target[:, 1:]
+    labels = ids[:, 1:].masked_fill(~use, -100)
+    z = logits[:, :-1].float().transpose(1, 2)
+    loss = F.cross_entropy(z, labels, reduction="sum",
+                           ignore_index=-100)
+    return loss, use.sum()
+\end{lstlisting}
+
+Apply the same-document restriction inside attention as well. Otherwise a logit in the next document can depend on the preceding photograph even if the label at the boundary is ignored. To test isolation, replace the first image while holding its shape fixed. With dropout disabled, logits in the next document should agree to numerical precision. For the first document, measure the change in the probability of the correct platform when the replacement changes only that digit.
+
+Consider two examples containing 32 and 288 supervised tokens. Averaging their mean losses gives each token in the first example nine times the weight of a token in the second. Dividing their combined sum by 320 gives equal weight per token. With variable numbers of images per batch, accumulate the numerator and denominator separately over the entire update. If distributed data parallelism averages gradients over $R$ replicas, differentiate $R$ times each local sum divided by the global count. A replica with no labels contributes a differentiable zero. When the global count is zero, skip the update on every replica, including the weight decay and schedule advance.
+
+At fixed pixel area, forcing both a square crop and a tall timetable column into a fixed square distorts aspect ratio and crushes fine print; dynamic native-resolution patch grids with 2D rotary embeddings as in Pixtral~12B~\cite{pixtral} and Qwen2.5-VL~\cite{mqvl}, or overlapping high-resolution tiles paired with a low-resolution thumbnail, preserve glyph aspect ratio, provided tile origin coordinates accompany local patch positions and evaluation deduplicates boxes falling inside tile overlap seams ($[0,512)\cap[448,960)$).
+
+\section{Discrete Visual Codebooks, Diffusion and Continuous Flow Matching}\label{mgen}
+
+When a railway notice interleaves prose, a route diagram and a caption, generating the diagram inside the same model requires choosing between a discrete vector-quantised codebook and continuous latent denoising or flow matching.
+
+\subsection{Vector Quantisation and Straight-Through Codebook Commitments}
+
+An image encoder can reduce the input to a grid of continuous vectors $z_i$. Fix a table of $K$ vectors $e_k$ and replace each $z_i$ by its nearest table entry in squared Euclidean distance. The integer
+\[
+ c_i=\arg\min_{1\leq k\leq K}\|z_i-e_k\|^2
+\]
+is a symbol in a discrete alphabet. The decoder receives the grid of selected vectors and reconstructs the picture. In vector quantisation~\cite{mvq} both encoder and codebook learn from reconstruction using the straight-through estimator $z_i+\operatorname{sg}(e_{c_i}-z_i)$ alongside codebook and commitment penalties $\|\operatorname{sg}(z_i)-e_{c_i}\|^2+\beta\|z_i-\operatorname{sg}(e_{c_i})\|^2$. Track the histogram of assignments over enough images to see rare symbols. The exponential of its entropy, $\exp(-\sum_k p_k\log p_k)$, equals $K$ under uniform use. A large value says nothing about which details survive.
+
+With $K=8192$ and a $32\times32$ grid the fixed-length representation costs $1{,}024\times13=13{,}312$ bits per picture, excluding framing and the shared model. In a causal transformer it costs 1,024 predictions. The entropy of the marginal histogram can be high even when the next symbol is easy to predict from its neighbours. To estimate the achievable rate under a trained predictor, sum its negative log probabilities in base two in the agreed scan order.
+
+Chameleon \cite{mcham} uses a common sequence of discrete image and text symbols. An image-start symbol can follow the paragraph. Within the image you can restrict predictions to valid codes and end the image after a declared grid size. A restricted softmax trains the conditional distribution given the type. A shared unrestricted softmax must also learn when the type changes. If you train with types supplied at every position, provide the same information during generation or separately train a predictor for it.
+
+\subsection{Gaussian Denoising Posteriors and Continuous Flow Transport}
+
+Inspect codec reconstructions before training the sequence model: if discrete quantisation blurs platform digits 2 and 4 into one code, no autoregressive prior can recover them. Latent diffusion~\cite{mldm,mddpm} instead corrupts a continuous clean latent $z_0$ across noise schedule $\bar\alpha_t=\prod_{j=1}^t\alpha_j$ via $z_t=\sqrt{\bar\alpha_t}z_0+\sqrt{1-\bar\alpha_t}\epsilon$ ($\epsilon\sim\mathcal N(0,I)$), fits $\epsilon_\theta(z_t,t,c)$ by squared error, and reverses the chain through the conditional Gaussian precision $\alpha_t/(1-\alpha_t)+1/(1-\bar\alpha_{t-1})=1/\tilde\beta_t$:
+\[
+ z_{t-1}=\frac{1}{\sqrt{\alpha_t}}\left(
+ z_t-\frac{1-\alpha_t}{\sqrt{1-\bar\alpha_t}}
+             \epsilon_\theta(z_t,t,c)\right)
+ +\sqrt{\tilde\beta_t}\,\xi,\qquad \tilde\beta_t=\frac{(1-\alpha_t)(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}.
+\]
+
+Flow matching~\cite{mflow} simplifies probability transport to straight-line interpolation $x_t=(1-t)u+tx$ ($t\in(0,1)$) from standard Gaussian noise $u\sim p_0$ to clean data $x\sim p_1(\cdot\mid c)$, fitting a velocity network $v_\theta(x_t,t,c)$ by mean squared error against constant path velocity $x-u$. Because crossing paths (such as $-1\to 1$ and $1\to -1$ meeting at $x_{1/2}=0$) create velocity ambiguity at fixed $(x_t,t)$, orthogonal decomposition $\mathbb E[\|V-a\|^2\mid x_t,t,c]=\mathbb E[\|V-m\|^2\mid x_t,t,c]+\|m-a\|^2$ shows that the squared-error optimum is the conditional expectation $m(x_t,t,c)=\mathbb E[x-u\mid x_t,t,c]$. Why does integrating the deterministic ordinary differential equation $dx_t/dt = m(x_t,t,c)$ from $u\sim p_0$ transport $p_0$ to the exact data marginal $p_1(\cdot\mid c)$? For any smooth compactly supported test function $f$, differentiating $\mathbb E[f(x_t)\mid c]$ along the random straight segments and conditioning on $x_t$ yields
+\begin{align*}
+ \frac{d}{dt}\int f(z)p_t(z\mid c)\,dz
+ &=\mathbb E\bigl[\nabla f(x_t)^\top(x-u)\,\big|\,c\bigr]
+ =\int \nabla f(z)^\top m(z,t,c)\,p_t(z\mid c)\,dz\\
+ &=-\int f(z)\,\nabla\cdot\bigl(p_t(z\mid c)m(z,t,c)\bigr)\,dz,
+\end{align*}
+where the last equality integrates by parts with vanishing boundary terms. Since $f$ is arbitrary, the marginal density $p_t$ satisfies the mass-conservation \emph{continuity equation} $\partial_t p_t + \nabla\cdot(p_t m)=0$; whenever $m$ is Lipschitz enough for the ODE flow to have a unique solution, the pushforward of $p_0$ along $m$ shares the identical continuity equation and initial density $p_0$, so it equals $p_t$ at every $t\in[0,1]$:
+
+\begin{lstlisting}[language=Python]
+import torch
+
+def velocity_loss(net, x, cond):
+    u = torch.randn_like(x)
+    t = torch.rand(len(x), device=x.device, dtype=x.dtype)
+    w = t.view(len(x), *([1] * (x.ndim - 1)))
+    xt = (1 - w) * u + w * x
+    return (net(xt, t, cond) - (x - u)).square().mean()
+
+@torch.no_grad()
+def sample(net, u, cond, steps):
+    if steps < 1:
+        raise ValueError("positive step count required")
+    x = u
+    for j in range(steps):
+        t = x.new_full((len(x),), j / steps)
+        x = x + net(x, t, cond) / steps
+    return x
+\end{lstlisting}
+
+Use floating point inputs with enough precision to distinguish successive times, and put the network in evaluation mode for sampling. For a constant field the sampler must return the initial noise plus the field, up to rounding, for every positive step count.
+
+\subsection{Block-Bidirectional Image Masks Inside Causal Transformers}
+
+Transfusion~\cite{mtrans} trains one transformer backbone with causal cross-entropy on text tokens and block-bidirectional flow/diffusion regression on contiguous noisy image patches, keeping preceding text causally masked from the image while feeding clean images whenever supervising downstream text captions (and logging per-modality gradient norms separately as in BAGEL~\cite{mbagel}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.62cm,y=-.62cm,font=\small]
+\foreach \i in {0,...,6}{
+ \foreach \j in {0,...,\i}{
+  \fill[teal!55] (\j,\i) rectangle ++(1,1);
+ }
+}
+\fill[ochre!60] (2,2) rectangle (5,5);
+\draw[step=.62cm,white] (0,0) grid (7,7);
+\draw[ink] (0,0) rectangle (7,7);
+\foreach \i/\labelname in {1/text,3.5/image,6/text}{
+ \node at (\i,-.55) {\labelname};
+ \node[anchor=east] at (-.2,\i) {\labelname};
+}
+\node[align=left,anchor=west] at (8,3.5) {Rows are queries.\\Columns are keys.\\White entries are hidden.};
+\end{tikzpicture}
+\caption{Visibility inside one mixed document. The full square applies to noisy image latents. Autoregressive prediction of discrete codes requires a causal triangle there as well.}
+\end{figure}
+
+If the model must caption a clean image, give it clean conditioning images during training. Otherwise the text after an image can learn to rely on a distribution of corrupted inputs that differs from the one used for captioning. When you expose both clean and noisy copies of a target for efficiency, inspect the mask through multiple layers. A word that reads the clean copy and is itself visible to the denoiser leaks the answer indirectly.
+
+For $n$ text targets and $m$ scalar image targets, consider $L=L_{\rm text}/n+\lambda L_{\rm image}/m$, where each numerator is a sum. Halving the image grid spacing quadruples the number of spatial sites but leaves the explicit multiplier of the mean unchanged. Moving both sums under one denominator instead changes the relative weight. Record the reduction convention along with $\lambda$. In an experiment like BAGEL \cite{mbagel}, where understanding and generation share parts of a model, I would additionally measure their gradient norms on the shared parameters. A loss numerically close to another in its own units can produce a much larger update.
+\chapter{Speech, Audio Codecs, Spatiotemporal Video and Multimodal Scaling}\label{mspeech}
+
+The platform changes while the departure board still shows the old number. The announcement contains the correction. A transcript preserves the words if it is accurate, but usually discards the sound of the chime that tells a passenger an announcement is about to begin. If you pretrain a system to describe the whole recording, you need examples on which sounds other than speech affect the prediction.
+
+\section{Time and Frequency}
+
+A mono signal sampled at 16,000 Hz supplies 160,000 numbers in ten seconds. To obtain a spectrogram, multiply a window of $W$ samples by weights $w_j$, take its discrete Fourier transform and advance the window by $h$ samples. With transform size $F\ge W$ the power in bin $k$ of frame $m$ is
+\[
+ S_{mk}=\left|\sum_{j=0}^{W-1}x_{mh+j}w_j
+               \exp(-2\pi\mathrm{i}jk/F)\right|^2 .
+\]
+How do we read the indices in this expression? Fix $m$ and follow a single row of the array across $k$. Bin $k$ compares the window with a sinusoid making $k$ cycles in $F$ samples. The real and imaginary parts give comparisons with a cosine and a sine. Squaring their magnitudes and adding them gives the power used here. Following a column down the array shows how the power at that frequency changed during the announcement. A picture of these measurements, with time and frequency as its axes, is a \emph{spectrogram}.
+
+Use the $400$~Hz tone from Section~\ref{d:mediafeed} as a check. At 16,000 samples per second and $F=400$, neighbouring bins differ by $16000/400=40$ Hz. A 400 Hz tone completes ten cycles in the window of 400 samples. Look near bin 10 on the positive frequency side. If you double $F$ by filling the rest of the transform input with zeros, look near bin 20. You have changed the spacing of the measurements. You still have only 25 milliseconds of sound.
+
+A bank of nonnegative filters $A_{bk}$ combines adjacent frequencies. A log mel representation stores $\log(\delta+\sum_k A_{bk} S_{mk})$, with filters spaced on the mel scale and a small positive $\delta$ to bound the value at silence. This operation discards phase and reduces spectral detail. Preserve the waveform if you will later train a codec.
+
+With $W=400$ and $h=160$ each window spans 25 ms and advances 10 ms. Without padding, $N\ge W$ samples give $1+\lfloor(N-W)/h\rfloor$ frames because the last window must end within the recording. Our example gives 998 frames. A temporal convolution of kernel width 3, stride 2 and one position of padding on each side reduces that count to 499. Even a caption of six words can therefore require hundreds of input positions.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.18cm,y=.68cm,font=\small]
+\draw[->] (0,0)--(59,0) node[right]{ms};
+\foreach \t in {0,10,...,50}{
+ \draw (\t,.12)--(\t,-.12) node[below]{\t};
+}
+\foreach \i in {0,1,2,3}{
+ \filldraw[fill=teal!15,draw=teal] (10*\i,4.2-\i) rectangle ++(25,.55);
+ \node at (10*\i+12.5,4.48-\i) {frame \i};
+}
+\draw[dashed,ochre,thick] (30,0)--(30,5.2);
+\end{tikzpicture}
+\caption{At 30 ms the second frame has started but needs five more milliseconds of audio. Assigning a frame the time of its first sample can hide future information in a streaming experiment.}
+\end{figure}
+
+For a live system, give every vector both an event time and an availability time. You may choose the centre of a window as its event time. The last sample in that window sets a lower bound on availability. A subsequent bidirectional encoder can push availability to the end of the utterance. Training a causal language model on top of that encoder does not remove this delay.
+
+\section{Targets from Untranscribed Audio}
+
+One option is to learn a feature extractor on the waveform, mask consecutive latent frames and infer the missing content. In wav2vec 2.0 \cite{mw2v}, a context network sees masked features while a quantizer produces targets from unmasked features. Let $c_t$ denote the context vector at a masked time and $\mathcal Q_t$ a collection containing its target $q_t$ and distractors. For temperature $\tau>0$ the contrastive term is
+\[
+ -\log\frac{\exp(\operatorname{cos}(c_t,q_t)/\tau)}
+ {\sum_{q\in\mathcal Q_t}\exp(\operatorname{cos}(c_t,q)/\tau)} .
+\]
+Drawing distractors from the same utterance reduces the usefulness of speaker identity as a shortcut. Repeated syllables can still produce identical targets. Count actual code collisions and inspect the diversity of the assignments.
+
+HuBERT \cite{mhub} separates target construction from the masked prediction update. Cluster frame features offline, store a label for each frame and train the network to predict cluster labels on masked spans. Later clustering rounds can use hidden states of a trained model. A label need only be a reproducible target at this stage. To determine whether the representation is useful for the announcement, hold the labelled speech budget fixed and compare transcription after the same adaptation procedure.
+
+Frames separated by 10 ms share much of their input. An isolated missing frame can be predictable by interpolating between the two neighbours. Masking a span restricts that shortcut. Compare spans in seconds when changing encoder stride. Ten positions at 50 Hz hide 200 ms, whereas at 12.5 Hz they hide 800 ms. Keeping the span length fixed in positions changes the prediction problem by a factor of four in physical time.
+
+\section{Transcripts and Weak Supervision}
+
+Whisper \cite{mwh} trains on 680,000 hours of multilingual, multitask audio supervision. With an encoder producing $A$ and a task specification $s$, the decoder minimises the negative log of $\prod_i p(y_i\mid y_{<i},A,s)$. The same speech can have one target in the original language and another in translation. Omitting $s$ forces the decoder to infer which target convention the data supplier used.
+
+A subtitle may be a translation, a paraphrase, an excerpt or a string left on screen across a long silence. Store its original interval. To cut the recording, group adjacent intervals, include enough boundary context and flag text that crosses a cut. Measure how often a sampled word falls outside its assigned audio segment. A systematic offset of 500 ms spans 25 encoder positions at 50 Hz. If you train a word-level local alignment loss, an offset of that size can put every positive outside its assigned window.
+
+For transcription, report word error rate $(S+D+I)/N$ for substitutions, deletions and insertions in a minimum-edit alignment with $N$ reference words. State how you handle numerals, punctuation and segmentation. With four reference words and one incorrect digit, the rate is $25\%$. If you normalise both platform numbers to a generic number symbol, the measured error disappears. Keep a second score for exact recovery of the platform. On clips with no reference words the denominator vanishes. Count inserted words per minute of nonspeech separately.
+
+\section{A Codec for Sound Generation}
+
+An acoustic decoder has to recreate far more than the transcript. A neural codec such as EnCodec \cite{menc} maps a waveform into a sequence of vectors and approximates each with a sum of code vectors. With $r_0$ the initial vector, select the nearest entry of table $j$ to $r_{j-1}$, then subtract it,
+\[
+ k_j=\arg\min_k\|r_{j-1}-e_{jk}\|^2,\qquad
+ r_j=r_{j-1}-e_{jk_j}.
+\]
+The reconstruction before waveform decoding is $r_0-r_J=\sum_{j=1}^J e_{jk_j}$. Later tables correct residual errors left by earlier tables. The order alone gives no guarantee that the first table contains every word.
+
+Suppose a codec emits eight indices per frame at 50 frames per second and each table contains 1,024 entries. Fixed-length transmission costs $8\times50\times10=4{,}000$ bits per second. Flattening these indices into one sequence costs 400 autoregressive steps per second of sound. Instead predict the first index of a frame with a temporal transformer and condition a smaller network on it to predict the remaining seven. The large transformer then advances 50 times per second. The smaller network still has to finish each frame in time for playback. Qwen3-Omni \cite{momni} gives a large-scale example of separating reasoning and speech generation and modelling several codebooks.
+
+I would ask a listener to transcribe the platform number in the original recording, a reconstruction from the reference codes and a sample generated from the announcement text. Keep the order of presentation random and withhold the printed number. If the listener hears 3 in the original and 8 in the reconstruction, I would investigate the codec before changing the language model.
+
+\subsection{An Error in an Announcement}
+
+A particular difficulty with a correction is that the original announcement and the correction may be almost identical. Make recordings of the same speaker announcing platform 3 and platform 8 in otherwise identical sentences. For each recording keep the time interval occupied by the digit. Check the transcript after reconstructing the entire sentence. Reconstructing only the marked interval changes the acoustic context available to the codec at both ends of the digit.
+
+Suppose the original and reconstructed sentences are read correctly but the generated announcement is wrong. Give the temporal predictor the reference codes up to the beginning of the marked interval and ask it to continue. Compare this with generation from the beginning of the sentence. If the error occurs only after a generated prefix, inspect the preceding audio. A misplaced pause can change the location of the digit. Score the transcription of the completed sentence before declaring that the digit itself was lost.
+
+The listener's judgement concerns what was said. It will tell you little about a missing chime. For the station I would keep a separate record of whether the chime occurred and whether it preceded the correction. We shall need the same distinction between content and timing when we combine the recording with the video.
+
+\section{Frame Sampling, Spatiotemporal Tubelets and Multimodal RoPE}\label{mvideo}
+
+A video of the departure board supplies image frames, an audio stream and occasional burned-in captions; deciding whether the loudspeaker announcement preceded the visual change on the board requires synchronised physical timestamps across modalities.
+
+\subsection{Sampling Phase, Nyquist Event Capture and Clock Drift Alignment}
+
+Sample frames every $\Delta$ seconds with a random initial phase uniform on $[0,\Delta)$. Ignoring recording boundaries, the waiting time from the start of the event to the next sample is uniform over one period, so the probability of capturing at least one frame of an event lasting $\ell$ seconds is $\min(1,\ell/\Delta)$ (missing a $200$~ms flash four times out of five at $1$~fps, and missing every occurrence if deterministic sampling locks out of phase with a periodic display).
+
+For the platform question, an easily visible board transition between a $10.0$~s frame and an $11.0$~s frame still leaves temporal precedence undetermined against a $10.6$~s audio announcement; preserve an explicit ambiguity interval rather than forcing annotators to guess. Decode exact container presentation timestamps rather than dividing frame index by nominal FPS, and align unsynchronised audio and video clocks across at least two anchor pairs $(a_1,v_1),(a_2,v_2)$ via $v_1+(a-a_1)(v_2-v_1)/(a_2-a_1)$.
+
+\subsection{Factorised Spatiotemporal Tubelets, 3D Multimodal RoPE and Streaming Cutoffs}
+
+Dividing $T$ frames of resolution $H\times W$ into tubelets of $r$ frames by $p\times p$ pixels yields $(T/r)(H/p)(W/p)$ tokens ($8\times 196=1{,}568$ tokens and $1{,}568^2=2{,}458{,}624$ full-attention pairs for 16 frames at $224\times 224,r=2,p=16$, versus $FS(S+F)=319{,}872$ pairs under factorised spatial-then-temporal attention). Notice how modern native multimodal decoders such as Qwen2.5-VL and Qwen3-Omni~\cite{mqvl,momni} unify text, images and video inside one rotary attention mechanism via \emph{Multimodal 3D RoPE (M-RoPE)}: partition each head's $a/2$ rotary frequency pairs into three disjoint coordinate groups $(t_i, h_i, w_i)$ representing physical time, vertical row and horizontal column. On plain text tokens all three coordinates advance identically ($t_i=h_i=w_i=i$), reducing M-RoPE algebraically to standard 1D RoPE; on a static image $t_i$ stays constant across patches while $(h_i,w_i)$ trace the 2D grid; and on video tubelets $t_i$ increments proportional to physical frame timestamp while $(h_i,w_i)$ index spatial patches.
+
+In self-supervised video masking (VideoMAE~\cite{mvmae}), extend spatial patch masks coherently along time tubes so static printed digits cannot be copied trivially from adjacent frames: independently with probability $0.9$ in each of eight groups, the chance that it is visible somewhere is $1-0.9^8$, about $57\%$. With a common mask it is $10\%$. This difference helps explain why the structure of the mask matters even at a fixed fraction of missing sites.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.48cm,y=.48cm,font=\small]
+\foreach \x in {0,5,10,15}{
+ \begin{scope}[shift={(\x,0)}]
+ \fill[teal!30] (0,0) rectangle (4,3);
+ \fill[ink!65] (1,0) rectangle (2,3);
+ \fill[ink!65] (3,1) rectangle (4,2);
+ \draw[white,step=.48cm] (0,0) grid (4,3);
+ \draw[ink] (0,0) rectangle (4,3);
+ \end{scope}
+}
+\draw[->] (0,-.7)--node[below]{presentation time}(19,-.7);
+\end{tikzpicture}
+\caption{A common mask across four temporal groups. Dark cells stay hidden. Camera motion can still move the same printed digit into a visible cell.}
+\end{figure}
+
+\subsection{Causal Streaming Availability Versus Long-Context Audiovisual Budgets}
+
+To combine live streams without leaking future audio through chunk-wide peak normalisation or bidirectional encoders, tag each token with both physical event time and causal availability time:
+
+\begin{lstlisting}[caption={Pseudocode for Streaming Examples}]
+for cutoff, request, target in queries:
+    prefix = []
+    for item in encoded_observations:
+        if item.available_at <= cutoff:
+            prefix.append(item)
+    sort(prefix, key=(event_time, source, local_index))
+    emit(prefix, request, target)
+\end{lstlisting}
+
+Compute availability through every preprocessing operation, including chunk normalisation. A spectrogram divided by the maximum of the entire recording leaks a statistic of future audio. For a streaming test, truncate the raw recording at the cutoff and re-encode. The retained representations should agree with the ones labelled available in the full run. Include one test where the omitted suffix contains a louder sound.
+
+An offline system can read both tracks to the end. To check that it uses their relation, keep the frames fixed and move the announcement across the board change. Choose offsets large enough to exceed timing uncertainty and remove artefacts at the join by trimming both versions to a common interior interval. Evaluate both versions of each example together. Accuracy on individual examples can be $50\%$ for a model that always guesses the announcement came first. Accuracy on pairs requiring both answers to be correct is zero for that model.
+
+\subsection{Token-Slot Accounting Over Hour-Long Audiovisual Contexts}
+
+The Qwen3.5-Omni report~\cite{mom35} describes a $256\text{K}$-token window supporting over ten hours of audio or $400$~s of $720\text{p}$ video at $1$~fps as separate capacity ceilings: reserving $8{,}192$ tokens for text inside $262{,}144$ positions leaves $7.05$ audio tokens/s over ten hours, whereas combining one hour of $1$~fps video at $64$ patches/frame with $7$ audio tokens/s already consumes $3{,}600(64+7)=255{,}600$ positions before delimiters.
+
+\section{Multimodal Allocation Across Model Scales}\label{mscale}
+
+To verify genuine visual reading across model scales, evaluate paired route maps where only the drawn bus number changes while surrounding prose stays identical, testing both at each model's native operating resolution and at a common downsampled raster so pixel-aliasing limits are separated from language-backbone capacity.
+
+\subsection{Pixel-Shuffle Connectors in Sub-Billion Models to Trillion-Weight Schedules}
+
+In compact vision-language models such as SmolVLM ($256\text{M}$ to $2.2\text{B}$~\cite{msmol}), folding $r\times r$ adjacent encoder patches of width $768$ into one vector of width $768r^2$ (pixel-shuffle space-to-depth) before projecting to decoder width $576$ holds projection multiply-adds constant ($1024\times 442{,}368 = 256\times 1{,}769{,}472 = 64\times 7{,}077{,}888$ on a $32\times 32$ patch grid) while dividing decoder sequence length by $r^2$. At $7\text{B}$ to $30\text{B}$ scales (MM1~\cite{mmm1}, Tong et al.~\cite{mtongue}), doubling per-image token count inside a fixed $40\text{B}$ visual token budget cuts unique image exposure from $125\text{M}$ to $69.4\text{M}$ pairs unless total training tokens expand accordingly. Finally, in trillion-parameter sparse continuations such as Kimi~K2.5 ($1\text{T}$ total, $32\text{B}$ active, $400\text{M}$ vision encoder over $15\text{T}$ mixed tokens~\cite{mcard,mkimi}), introducing images early at $10\%$ concentration throughout training outperformed late $50\%$ visual concentration at identical $10\%$ cumulative visual exposure ($65.7$ versus $61.5$ OCR accuracy); always log per-expert dropped visual tokens so bursty late-stage visual batches do not silently overflow MoE expert buffers.

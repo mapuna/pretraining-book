@@ -1,0 +1,639 @@
+\chapter{Corpus Acquisition, Web Curation and Deduplication}\label{data}
+
+You ask the question in Chapter~\ref{objectives} and the model tells you to take bus 41 to the park. You have the original guide in front of you. It says 38. We have just seen how a change in the timetable could account for the difference. Suppose the timetable has never changed. I would like to see what became of the following table when we extracted the text of the guide.
+
+\begin{center}
+\begin{tabular}{lc}\toprule
+Destination & Bus from the station\\\midrule
+Park & 38\\
+Lake & 41\\\bottomrule
+\end{tabular}
+\end{center}
+A program that reads down each column may return \texttt{Destination Park Lake Bus from the station 38 41}. A second program returns
+\begin{lstlisting}
+Park. Bus from the station 38.
+Lake. Bus from the station 41.
+\end{lstlisting}
+Both programs returned the names and numbers correctly. In the first output, if you know that the columns have equal length, you can match the first destination with the first number. What if a cell is empty and the program skips it? The bus numbers from that point onwards could each be associated with the wrong destination. The second program used the positions of the cells on the page to keep each destination with its bus number.
+
+Look at the words immediately preceding 38. The last destination in the first version is Lake. In the second it is Park. We can train a model on each version of the same collection of guides and measure the loss on the bus numbers separately. I would then give both models a page from a guide I had set aside and ask which bus to take. Predicting the next number in a table and answering a passenger who asks for directions are different uses of the same information.
+
+We shall need the page again if we discover that the extractor was at fault. If we retained only plain text, we may have no way of recovering the missing cell. For a model that is also to read the drawing I would keep its location and its connection to the caption. What we can retain depends on the terms under which we obtained the guide. I would settle that question before arranging to collect the rest of the publisher's catalogue.
+
+\section{The Unit of Acquisition}
+
+The collection of material from which we prepare training examples is the \emph{corpus}. It is tempting to speak of the documents in a corpus as though the word \emph{document} always identified the same object. Consider a route table whose heading is printed on page 41 and whose last row appears on page 42. A publisher may supply a file per page. If we turn each file into a separate training example, the heading will be missing from the example containing the last row.
+
+In a web crawl, a program visits addresses and saves the responses. One response can contain a menu, the article you want and a collection of unrelated comments. You may want to split that response into several examples. For the route table we wanted to combine files. I use \emph{source object} for what we acquired and \emph{training record} for the material we assembled to be read together. A record can have several sources and a source can contribute to several records.
+
+Give every source object a permanent identifier within a versioned catalogue. A URL by itself is inadequate. Two acquisitions from the same URL can contain different editions. For a crawl, keep the snapshot identifier and the record location within that snapshot. For a source that permits local archiving, record the digest of the bytes you acquired. The digest lets you check whether a subsequent extraction used the same bytes.
+
+I use a separate table of derivations. A row names an output object, its parent, the transformation and its version, and the relevant range in the parent. A child can occur in several rows. If we reconstruct a table from two pages, both pages are parents. In a page image the range can be a rectangle, in a recording a time interval. Text offsets need a unit. The byte index in a UTF-8 file generally differs from the index in the decoded string.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+ box/.style={draw=ink,rounded corners=2pt,minimum height=7mm,
+             inner xsep=3pt,align=center},
+ edge/.style={-{Latex[length=1.7mm]},draw=ink}]
+\node[box,fill=teal!9] (a) at (0,1) {Page 41};
+\node[box,fill=teal!9] (b) at (0,-1) {Page 42};
+\node[box] (c) at (3,1.4) {Paragraph};
+\node[box] (d) at (3,0) {Route table};
+\node[box] (e) at (3,-1.4) {Drawing};
+\node[box,fill=ochre!12] (f) at (7,1) {Text record 17};
+\node[box,fill=ochre!12] (g) at (7,-1) {Image and table 18};
+\foreach \x/\y in {a/c,a/d,b/d,b/e,c/f,d/f,d/g,e/g}
+ \draw[edge] (\x) -- (\y);
+\end{tikzpicture}
+\caption{Two pages of a guide. A correction to page 41 can invalidate the table in record 18 even though the drawing comes from page 42.}
+\label{d:parents}
+\end{figure}
+
+Keep the evidence for a source decision with the catalogue. A useful entry identifies the supplier, the terms you reviewed and their date, the permitted operations, the decision maker, any expiry date, and a means of recording a correction or withdrawal. Decide separately whether to retain source bytes, derive features, train on them, distribute the derived data and distribute a model. Refer unresolved cases to the person responsible for those decisions. The sampler should see an explicit list of eligible objects for this run.
+
+For example, suppose page 41 in Figure~\ref{d:parents} contains a customer's handwritten telephone number. A reviewer marks it for exclusion. Until the review is complete, you can traverse the derivation table from page 41 and suspend both records. If the reviewer approves a redacted page, generate new records, check the image as well as its extracted text, and issue a new manifest. A manifest lists the exact objects admitted to an experiment. Keep the old decision history subject to the applicable retention policy. A log of the rejection need contain only an identifier and a reason. Copying the rejected text into the log would give you another collection to review.
+
+Now suppose you discover the error after training has begun. At an update the program reads a batch of examples and changes the parameters. You will often save the parameters and the state needed to continue the calculation. This saved state is called a \emph{checkpoint}. The part of the program that chooses the next examples is the \emph{sampler}. Its position in the data matters on resumption. Starting at the beginning with the saved weights would give the earlier examples an extra opportunity to affect them.
+
+Find the first batch that used the faulty record. If a saved checkpoint precedes that batch, you can resume from it with the corrected data and repeat the subsequent updates. Replacing a file at the current step prevents future use of the old file. It leaves the effects of the earlier updates in the parameters and in any history kept by the update rule. If the requirement is that the run should never have used the old record, you need to check the history of the starting model as well.
+
+\section{Extraction Errors}
+
+For each class of document, make a small reference transcription before you compare extractors. Include the features a random sample of characters would miss. In a code listing I would check indentation and the distinction between a minus sign and a line break. In a table I would test the association of each quantity with its unit and its row heading. A page containing one wrong decimal point in a thousand characters can score well by character accuracy.
+
+For HTML, decode the declared character set and record the errors. Preserve the tree long enough to distinguish a navigation menu from an ordered list in the body. If a line occurs on many pages of the same site at the same location in the tree, it is a candidate for removal. Test that rule on the column headings of tables. A heading such as \emph{Last bus on Sundays} is likely to recur on all the pages where you need it. When a table spans pages, copy the heading into each independent serialization of its rows and record the operation.
+
+A PDF may contain both a scanned page and an invisible text layer. On a sample, compare the coordinates and reading order of the text layer with the page before paying for optical character recognition. A common error is to read the first line of the left column, then the first line of the right column. Most individual words survive. You can detect the error by inspecting transitions between text boxes. Preserve the original coordinates through deskewing and cropping by recording the inverse coordinate transform.
+
+Now suppose a model rewrites a page during extraction. Compare the generated bus numbers against the visible cells and check a sample of the associations by hand. Label the output as a derivation by that model. This also gives you a way of removing all rewrites made by one version when you discover an error.
+
+Suppose an extractor retains twice as much text as another one. We could have recovered a column that was missing. We could also have copied every navigation menu twice. The amount of text obtained from the same source material is the \emph{yield}. Ryan et al.~\cite{dgc} compare the yield of a generative extractor and selector with those of other procedures on a fixed collection of web pages. They also train language models on the results.
+
+For your own comparison, hold the training budget fixed and evaluate both models on the same reserved material. If the new procedure costs $E$ hours of accelerator time and its output will be used in $k$ comparable runs, the charge per run for extraction is $E/k$ hours. You may be able to afford a procedure for a collection you intend to reuse that you would decline for an experiment you will run once.
+
+\section{Selection and the Cost of a Rejection}
+
+Before I ask a program to accept or reject a page, I give a reader the extracted record. Which bus would she take from the station to the park on Sunday? At what time does the last one leave? I then give her the page. If she needed the page to discover that the timetable she used applies only on weekdays, I would mark the record unusable for this experiment. I would keep a blank reservation form in a separate category. It may be just what we need for an experiment on filling in forms.
+
+We can use these decisions to fit a \emph{classifier}, a model that assigns a page $x$ a score $s(x)$ for being usable. To turn the score into a decision, choose a threshold $\tau$ and keep pages with $s(x)\ge\tau$. A higher threshold can reduce the work wasted on damaged pages. It can also remove every example of a particular type of drawing. To judge the threshold we shall need to look at some of the pages we rejected.
+
+Suppose every page you have seen from a publisher is cleanly printed. A classifier that uses the frequencies of short sequences of letters can recognise the publisher's name. If you train it on some pages from each guide and check its predictions on the remaining pages, it may score accurately on that split while teaching you almost nothing about its ability to select a legible page from a publisher whose name it has never seen.
+
+For this purpose I would put aside the material from some publishers before fitting the classifier. I can try several thresholds and use the decisions made by our reader on these publishers' pages to choose one. This is a use of a \emph{validation set}. The choice of threshold now depends on these pages. In fact, if I keep trying different classifiers until one does well on them, I may have selected a classifier that happens to suit these particular publishers. For an estimate of performance after I have made my choices, I need material from another set of publishers. I shall call this the \emph{test set} and leave it alone until I am ready to test the procedure.
+
+Notice how the question determined what to put aside. If the intended use is to process next year's guides from publishers we already know, I would try an earlier year for training and a later year for validation. In either experiment I would review pages well away from the threshold. An error that assigns a low score to every page in a particular script can go undetected if you inspect only those pages on which the classifier was in doubt.
+
+\begin{table}[htbp]
+\centering
+\caption{An Illustrative Audit of a Page Filter}
+\label{d:audit}
+\begin{tabular}{lrrr}
+\toprule
+Decision and source & Pages & Reviewed & Usable in sample\\
+\midrule
+Keep, recent & 800000 & 200 & 196\\
+Keep, older & 100000 & 200 & 160\\
+Reject, recent & 50000 & 200 & 10\\
+Reject, older & 50000 & 200 & 120\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the illustrative audit in Table~\ref{d:audit} I divided the collection by the filter's decision and the age of the guide. A group obtained in this way is called a \emph{stratum}. The reviewer drew a uniform sample without replacement within each stratum. There are as many reviewed pages in the last row as in the first. There are far fewer pages in the collection represented by the last row. We must allow for this difference when estimating a total.
+
+For example, the reviewer could use 120 of the 200 rejected older pages. If that proportion applies to all 50,000 pages in the row, the filter has rejected $50{,}000(120/200)=30{,}000$ usable pages there. In general, if row $h$ contains $N_h$ pages and the usable fraction in its sample is $\widehat p_h$, the estimated number of usable pages in the row is $N_h\widehat p_h$. Applying this calculation throughout the table gives
+\begin{align*}
+ \text{Usable pages kept} &\simeq 800{,}000(0.98)+100{,}000(0.80)=864{,}000,\\
+ \text{Usable pages rejected} &\simeq 50{,}000(0.05)+50{,}000(0.60)=32{,}500 .
+\end{align*}
+Among pages we kept, what fraction can we use? This fraction is the \emph{precision}, estimated here as $864{,}000/900{,}000=0.96$. Of all the usable pages, what fraction did we keep? This is the \emph{recall}. Its estimated value is $864{,}000/(864{,}000+32{,}500)$, or about $96.4\%$. The denominators refer to different populations.
+
+If we want to reconstruct the routes that ran twenty years ago, the more relevant recall is $80{,}000/(80{,}000+30{,}000)$, or $72.7\%$. I would examine the rejected older pages before buying another collection of guides. A change in the extractor may recover the material we need.
+
+\subsection{Uncertainty in the Audit}
+How seriously should you take the estimate of 30,000? Let us work out what would vary if the reviewer drew another sample from the same row. Write $N$ for the size of that row, $n$ for the sample size and $p$ for the unknown fraction of usable pages. Let $X_i$ be one if draw $i$ is usable and zero otherwise. Its mean is $p$. Since squaring a zero or a one leaves it unchanged, $\mathbb E X_i^2=p$ also. Expanding the square in the definition of variance gives
+\[
+ \operatorname{Var}(X_i)=\mathbb E[(X_i-p)^2]
+ =\mathbb E X_i^2-2p\,\mathbb E X_i+p^2=p(1-p).
+\]
+
+The draws are dependent. Once we have drawn a usable page, $Np-1$ usable pages remain among $N-1$. For $i\ne j$ the product $X_iX_j$ is one only if both draws are usable. Its expectation is the probability of this joint event. The \emph{covariance} is the average product of the deviations from the mean. Expanding $(X_i-p)(X_j-p)$ and averaging gives
+\[
+ \mathbb E[X_iX_j]-p^2=p\frac{Np-1}{N-1}-p^2
+ =-\frac{p(1-p)}{N-1}.
+\]
+The negative sign has a simple explanation. Drawing a usable page leaves a slightly smaller proportion of usable pages for the next draw. To see what this does to the sample fraction $\widehat p=(X_1+\cdots+X_n)/n$, write
+\[
+ (\widehat p-p)^2=\frac{1}{n^2}\sum_{i=1}^n\sum_{j=1}^n (X_i-p)(X_j-p).
+\]
+On taking expectations, the $n$ terms with $i=j$ give variances. For each $i$ there are $n-1$ other values of $j$, giving $n(n-1)$ covariances. Thus
+\[
+ \operatorname{Var}(\widehat p)
+ =\frac{p(1-p)}{n^2}\left(n-\frac{n(n-1)}{N-1}\right)
+ =\frac{p(1-p)}{n}\frac{N-n}{N-1}.
+\]
+If we inspect the whole row, the variance vanishes, as it should.
+
+The formula still contains the unknown $p$. It is natural to try $\widehat p$ in its place. There is a small correction to make. Since $\mathbb E\widehat p=p$ and $\mathbb E\widehat p^2=p^2+\operatorname{Var}(\widehat p)$, we have
+\[
+ \mathbb E[\widehat p(1-\widehat p)]=p(1-p)-\operatorname{Var}(\widehat p).
+\]
+Substituting the preceding expression on the right gives
+$p(1-p)N(n-1)/[n(N-1)]$. For $n>1$, multiplying $\widehat p(1-\widehat p)$ by $(1-n/N)/(n-1)$ consequently gives an estimate whose average over repeated samples equals $\operatorname{Var}(\widehat p)$. Such an estimate is said to be \emph{unbiased}. The page total is $N\widehat p$, so its variance has an additional factor $N^2$. For independently sampled rows in a set $H$, the variances add and we obtain
+\[
+ \widehat{\operatorname{Var}}\left(\sum_{h\in H}N_h\widehat p_h\right)
+ =\sum_{h\in H}N_h^2\left(1-\frac{n_h}{N_h}\right)
+ \frac{\widehat p_h(1-\widehat p_h)}{n_h-1}.
+\]
+The square root is the estimated \emph{standard error}, in pages. For the rejected older pages it is $50{,}000\sqrt{(1-200/50{,}000)(0.6)(0.4)/199}$, about 1733 pages. If the reviewer sampled guides and read every page in each of them, the calculation must use guides as the sampling units. Pages printed with the same damaged typeface will tend to fail together.
+
+For a token budget, replace the binary indicator on draw $i$ in stratum $h$ with the usable token count $y_{hi}$ (setting $y_{hi}=0$ on an unusable page), and let $\bar y_h=\frac1{n_h}\sum_{i=1}^{n_h}y_{hi}$ and $s_h^2=\frac1{n_h-1}\sum_{i=1}^{n_h}(y_{hi}-\bar y_h)^2$ denote the stratum sample mean and unbiased sample variance. Because the binary special case already cancelled $n_h$ against $s_h^2=\frac{n_h}{n_h-1}\widehat p_h(1-\widehat p_h)$, do not substitute $s_h^2$ directly for $\widehat p_h(1-\widehat p_h)$ in the formula above or you will divide by $(n_h-1)$ twice. Instead use the general stratified total estimator and its unbiased variance estimate,
+\[
+ \widehat Y=\sum_{h\in H}N_h\bar y_h,\qquad
+ \widehat{\operatorname{Var}}(\widehat Y)
+ =\sum_{h\in H}N_h^2\left(1-\frac{n_h}{N_h}\right)\frac{s_h^2}{n_h}.
+\]
+Switching from a page count to a token budget can reverse the priority of two sources whenever one of them supplies mainly short pages.
+
+\section{Industrial Web Curation Cascades and Quality Classifiers}\label{d:webcuration}
+
+Public pretraining corpora at the multi-trillion-token scale begin almost universally from raw web archives such as Common Crawl~\cite{crawlformat}, supplemented by encyclopaedias, scientific repositories, source-code archives and curated books. Turning petabytes of raw HTTP responses into a clean pretraining shard requires a multi-stage filtering cascade designed so cheap deterministic operations discard obvious noise before expensive neural classifiers run~\cite{dfw,ddclm,smolplay}.
+
+\begin{enumerate}
+\item \textbf{HTML Text Extraction and Boilerplate Stripping.} Common Crawl distributes both raw HTTP responses (\texttt{WARC}) and pre-extracted plain text (\texttt{WET}). Frontier pipelines such as FineWeb~\cite{dfw} and DataComp-LM~\cite{ddclm} start from \texttt{WARC} rather than \texttt{WET} because generic \texttt{WET} extraction retains navigation menus, cookie banners and footer boilerplate while mangling mathematical notation, tables and code indentation. Dedicated DOM extractors such as \texttt{trafilatura} or \texttt{resiliparse} prune boilerplate subtrees before serialising block elements; in FineWeb, switching from \texttt{WET} to \texttt{trafilatura} on the same crawl snapshots raised downstream benchmark accuracy across every evaluated task at fixed token budget.
+\item \textbf{URL, Safety and Provenance Filtering.} Before inspecting body text, domain blocklists and URL keyword scorers remove adult sites, spam farms, link aggregators and machine-generated SEO pages, while honouring publisher opt-out directives and licensing exclusions recorded in the manifest. After extraction, regular-expression and named-entity passes redact or mask personally identifiable information (email addresses, IPv4/IPv6 strings, telephone numbers and national identification numbers) without deleting numeric literals inside code or scientific tables.
+\item \textbf{Language and Script Identification.} Document-level classifiers such as FastText (\texttt{lid.176}) and GlotLID~\cite{dglot} assign posterior probabilities over languages and writing systems. Because low-resource languages suffer high false-positive rates from transliterated menus, URLs and boilerplate, FineWeb2~\cite{dfwii} pairs language thresholds with Unicode script-proportion checks so a page labelled Hindi that contains $85\%$ Latin boilerplate is routed to review or mixed-script handling rather than polluting a monolingual shard.
+\item \textbf{Heuristic Document and Line Filters.} Rule sets inherited from C4~\cite{t5}, Gopher~\cite{dchop} and FineWeb~\cite{dfw} reject malformed extractions at negligible CPU cost: documents outside plausible length or mean-word-length bounds, pages dominated by ellipsis lines, JavaScript fragments (\texttt{lorem ipsum}, \texttt{\{}), excessive symbol-to-word ratios, or high internal $n$-gram repetition (for example, top-2 to top-4gram character fractions exceeding Gopher thresholds, which otherwise cause severe late-training loss spikes~\cite{olmo2}). Every heuristic encodes cultural and orthographic assumptions: requiring English stop words or spaces between words silently deletes Chinese, Japanese and Thai prose, while stripping lines lacking terminal punctuation deletes source code, poetry and tabular timetables. Audit each filter separately per language and domain~\cite{dfwii}.
+\item \textbf{Perplexity and Model-Based Quality Classifiers.} Statistical $n$-gram language models fitted with KenLM~\cite{dkenlm} on Wikipedia or textbooks partition web text into low-, medium- and high-perplexity buckets (as in CCNet and Dolma), separating coherent prose from keyword spam while avoiding the trap of keeping only lowest-perplexity pages (which are often repetitive legal boilerplate). Modern frontier pipelines go one step further by distilling judgements from a strong language model into a lightweight classifier that can score tens of billions of documents on CPUs or small GPU pools. FineWeb-Edu~\cite{dfw} and FineMath~\cite{smolplay} prompt an instruction-tuned teacher to grade a few hundred thousand web pages on a $0$ to $5$ rubric for educational clarity and step-by-step reasoning, fit a linear head on frozen encoder embeddings (or a FastText classifier as in DCLM~\cite{ddclm}), and threshold at score $3$ or $4$. On 1B to 8B ablations, classifier-filtered web and math corpora (such as DCLM-Baseline, FineWeb-Edu and MegaMath~\cite{dmegamath}) double or triple MMLU, ARC and GSM8K learning efficiency per token compared with unfiltered heuristic crawls, at the cost of narrowing stylistic diversity unless blended back with general web, code and literary sources. Save raw continuous quality scores alongside every retained document rather than discarding rejected rows permanently, so later training stages can raise the threshold from $3$ to $4+$ during curriculum annealing without re-scoring the crawl.
+\item \textbf{Guarding Against Recursive Synthetic Contamination.} As web crawls after 2023 accumulate unlabelled machine-generated pages, indiscriminately scraping high-likelihood prose risks variance collapse in tail facts and minority dialects. Tracking pre-2023 crawl timestamps alongside burstiness and classifier-score audits lets you separate deliberate, verified synthetic generation (Section~\ref{mr:synthetic}) from unverified web regurgitation.
+\end{enumerate}
+
+\section{Duplicate Detection, Connected Components and Contamination}\label{d:copies}
+
+You have put the city transport department's guide in the test set. A travel agent has put the same guide on her website, with her telephone number on the cover. Your program acquired the agent's copy during a crawl. What will you be measuring if you now ask the model to supply the missing bus number on page 41?
+
+It depends on what you ask. If you want to know whether the model can recall a bus number it saw during training, the agent's copy is useful. If you want to know whether the model can read a table it has never seen, you have lost the use of this table for the test. A rule that puts different web addresses into different sets would have let this happen.
+
+There is a further difficulty even if both copies belong in training. Suppose the only other file we have is a guide to another city. Pick a file uniformly at random. The probability of reading about the first city is now $2/3$. If you meant to give each city the same probability, you can first choose the city and then a copy. Keeping the relationship between copies lets you change the sampling rule. It also lets you recover a damaged page from the other copy.
+
+\subsection{Exact Hashes, Shingles and MinHash Locality-Sensitive Hashing}
+
+Start with equality of the extracted bytes. Partition records by a cryptographic digest, sort within each partition and compare the bytes of records with equal digests. Choose the surviving representative by a deterministic rule, such as the eligible record with the most complete source metadata, breaking ties by catalogue identifier, so that a worker finishing a job a second earlier has no say in which record enters training.
+
+For a second comparison, remove page numbers and collapse runs of whitespace in a separate matching copy of prose while retaining the untouched original text for training. In source code, collapsing whitespace alters program semantics in indentation-sensitive languages, and in multimodal records two distinct diagrams may share a generic caption. Even in plain prose, aggressive normalisation can collapse opposite meanings:
+\begin{quote}
+Change from bus 36 to bus 38.\\
+Change from bus 38 to bus 36.
+\end{quote}
+A program that removes all the numbers would keep only one of these instructions.
+
+To find nearly equal documents, form the set $A$ of all consecutive sequences of $k$ words in the first document and the corresponding set $B$ in the second. Such a sequence is called a shingle. For nonempty sets their Jaccard similarity is
+\[
+ J(A,B)=\frac{|A\cap B|}{|A\cup B|}.
+\]
+Let us do this for the two instructions above. Drop the common introductory word \emph{Change} and the full stop. Set $k=2$ and move a window one word at a time along each of the remaining strings. For the first you obtain
+\begin{center}\small
+\texttt{from bus}, \quad\texttt{bus 36}, \quad\texttt{36 to}, \quad\texttt{to bus}, \quad\texttt{bus 38}.
+\end{center}
+When you reverse the instruction, \texttt{bus 38} and \texttt{bus 36} exchange places. They still occur in the set. Only \texttt{36 to} disappears and \texttt{38 to} takes its place. There are four pairs common to the instructions and six distinct pairs altogether. Hence $J=4/6$. With $k=1$ the score would have been one. We would have lost the order in which the words occurred.
+
+You might expect a longer window to settle the matter. In a document with 104 words and distinct five-word shingles there are 100 shingles. Replacing one word away from either end changes five. If all five new shingles are novel, the two sets have 95 common members and a union of size 105. The similarity is about 0.905 even if the change reverses the instruction. I use this score to locate pairs to compare, leaving the decision about revisions to a separate rule.
+
+A collection of $10^9$ documents has nearly $5\cdot10^{17}$ unordered pairs. To avoid most comparisons, order the universe of shingles by a common random permutation and record the first member of each set. The first member of $A\cup B$ is equally likely to be any of its elements. The recorded values agree precisely when this first member belongs to the intersection. The probability of agreement is therefore $J(A,B)$. This is the basis of MinHash.
+
+For the instructions in our example, suppose the random order starts with \texttt{bus 38}. Both sets record it, although it occurs in different places in the lists of pairs. If the random order starts with \texttt{38 to}, only the second set can record it. Of the six equally likely choices for the first member, four give agreement. It is essential to use the same order on both sets. If you shuffled each list independently, even two copies of the same five distinct pairs would agree only a fifth of the time.
+
+Repeat the experiment independently $br$ times. Divide the resulting signature into $b$ bands of $r$ entries each. Two documents become a candidate pair if they agree in all entries of any one band. Under the independence assumption the probability of this event at similarity $s$ is
+\[
+ P(s)=1-(1-s^r)^b.
+\]
+Indeed, $s^r$ is the probability of agreement in a given band, and $(1-s^r)^b$ is the probability that every band fails. Practical implementations approximate the random orders with seeded hash functions. Measure recall by inserting known editions into a test collection.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=8cm,y=3.7cm,font=\small]
+\draw[step=0.2,ink!12] (0,0) grid (1,1);
+\draw[->] (0,0) -- (1.05,0);
+\draw[->] (0,0) -- (0,1.08) node[left] {$P(s)$};
+\foreach \x in {0,.2,.4,.6,.8,1} \node[below] at (\x,0) {$\x$};
+\foreach \y in {.2,.4,.6,.8,1} \node[left] at (0,\y) {$\y$};
+\draw[teal,thick,domain=0:1,samples=101] plot (\x,{1-(1-\x^4)^32});
+\draw[ochre,thick,dashed,domain=0:1,samples=101] plot (\x,{1-(1-\x^8)^16});
+\node[teal] at (.2,.8) {$32\times4$};
+\node[ochre] at (.85,.3) {$16\times8$};
+\node[below] at (.5,-.11) {Jaccard similarity $s$};
+\end{tikzpicture}
+\caption{Candidate probabilities for two arrangements of 128 entries. The first number is the number of bands.}
+\label{d:bands}
+\end{figure}
+
+At $s=0.5$, Figure~\ref{d:bands} gives probabilities of about $0.873$ and $0.061$. The latter arrangement reduces comparisons among moderately similar documents. It also misses some of the pairs that the former would find. For a document shorter than $k$ words there is no minimum. Compare short texts separately. Putting all empty signatures in one bucket would recreate the quadratic problem.
+
+\begin{lstlisting}[language={},caption={Candidate Pairs for a Distributed Comparison}]
+for each record with a nonempty shingle set:
+    compute its signature under the shared orders
+    for each band j:
+        emit (j, entries in band j) -> record id
+group records by the full key on the left
+for each bucket:
+    if oversized: send to a separate comparison job
+    else: emit each unordered pair of distinct ids
+sort pairs by (smaller id, larger id) and remove duplicates
+for each remaining pair:
+    compute exact set similarity and record the differences
+\end{lstlisting}
+
+A bucket of $m$ records generates $m(m-1)/2$ pairs before merging. Inspect the largest buckets first: if a shared navigation bar accounts for most matches, strip that template in the comparison view and repeat the search on affected records, keeping a count of unresolved buckets rather than silently capping oversized buckets (which would conceal the highest-frequency boilerplate in the crawl).
+
+\subsection{The Global Versus Per-Dump MinHash Trap, Suffix Arrays and Semantic Deduplication}
+
+When applying MinHash across ninety or more Common Crawl snapshots, scope determines quality~\cite{dfw,smolplay}. Deduplicating globally across all snapshots at once removes $80\%$ to $90\%$ of raw tokens, yet FineWeb~\cite{dfw} demonstrated an unexpected trap: global MinHash disproportionately strips high-value reference pages that remain online across many crawls while leaving unique, low-quality ephemeral spam untouched, degrading downstream benchmark accuracy relative to \emph{per-dump MinHash} (deduplicating each crawl snapshot independently). FineWeb2~\cite{dfwii} resolved the underlying mechanism for multilingual corpora by tracking global cluster sizes and re-weighting surviving representatives by document quality rather than equating frequent survival across snapshots with noise.
+
+Document-level Jaccard similarity still misses two important classes of redundancy:
+\begin{itemize}
+\item \textbf{Exact Substring Deduplication via Suffix Arrays.} Two otherwise distinct articles may share a verbatim 200-token license header, cookie notice or pasted benchmark passage whose overlap falls well below the document-level Jaccard threshold. Concatenating the tokenised corpus of length $N$ into a flat byte or token array and constructing its \emph{suffix array} (the lexicographically sorted permutation of all suffix starting indices, paired with the longest-common-prefix array between adjacent sorted suffixes) locates every verbatim repeated substring of length at least $L_{\min}$ (typically $50$ tokens or $100$ UTF-8 bytes) in $O(N\log N)$ time and linear disk streaming~\cite{ddup}. Excising or masking repeated spans suppresses verbatim memorisation~\cite{memor} and cuts wasted updates on templated headers.
+\item \textbf{Semantic Deduplication in Embedding Space.} Paraphrased wire-service stories and rewritten scraper farms evade lexical shingling altogether. SemDeDup~\cite{dsem} embeds documents with a pretrained encoder, clusters them into $K$ coarse $k$-means centroids and prunes points within each cluster whose pairwise cosine similarity exceeds $1-\varepsilon$; D4~\cite{ddfour} combines SemDeDup with cluster-centroid diversification so training compute shifts away from dense, near-synonymous web clusters towards underrepresented topics.
+\end{itemize}
+
+\subsection{Connected Components and Benchmark Decontamination}
+
+Suppose the 2019 and 2020 editions agree on nine chapters out of ten, as do the 2020 and 2021 editions. If different chapters changed each time, only eight chapters agree between 2019 and 2021. Joining every pair that agrees on nine chapters places all three editions in one connected component.
+
+Place the entire connected component on one side of any split intended to measure generalisation to new guides, while keeping revised chapters inside the training partition when that family belongs to training. Deleting all but one representative of a connected component would discard every revision except the arbitrarily chosen edition. For a temporal experiment, instead give the model the earlier editions and ask it to read the changes in the latest one. Report which earlier editions it saw.
+
+A different comparison is needed for a benchmark item reproduced in a long discussion. If all 20 shingles of the question occur among 2000 shingles of the discussion, $J=0.01$. The containment score $|A\cap B|/|A|$, where $A$ is the question, equals one. Index the shingles of protected items with their positions. Stream the training collection through this index and collect hits by item and document. Check whether hits occur in order and close together, then inspect the passage. Include answer explanations and alternate renderings of formulas. Lee et al.~\cite{ddup} document the difference between recurring passages and duplicate examples in language model corpora.
+
+For a benchmark translated from another language, a text index in the target language cannot establish that the original is absent. Use the source identifiers if available. Otherwise retrieve candidate translations, inspect a sample of the matches with a bilingual reader and measure misses on translations deliberately set aside for this test. Carry exclusions through generated explanations, images of the question, captions and successive versions of the tokeniser training sample. If the teacher that wrote the explanations has an unknown training history, record that uncertainty.
+
+\subsection{Measuring Contamination Effects and Search Sensitivity}
+
+Suppose 80 of 1000 questions have a verified match. The model got 76 of those right and answered 644 of the remaining 920 correctly. The published set would give $72\%$ accuracy. The unmatched subset gives $70\%$. The two percentage points measure the effect of changing the test set. The difference would occur even without any training on the matched items if easy questions were copied more often.
+
+To estimate the effect of inclusion, assign entire question families at random to inclusion and exclusion in a separate, controlled training experiment. Use a purpose-built bank for which you can do this. Replace the excluded passages with unrelated passages matched for length and source. Repeat with the assignment reversed, keeping the training budget fixed. For a question family average the difference between its scores under inclusion and exclusion. Resample families to assess uncertainty. A family that teaches a method used by other families can improve both groups. The experiment then measures the additional benefit of direct exposure in the presence of that transfer. Keep the bank out of the evaluation you intend to publish as an independent test.
+
+\subsection{Planting Synthetic Probes to Bound Recall}
+
+You can test the search itself without training another model. Make a copy of the index on a development collection. Select a set of questions from a different bank and plant one copy of each question in a randomly chosen document. Vary the host document length independently of the length of the question. In a second copy of the index use transcriptions with known errors, and in a third use explanations in which the question has been paraphrased. Keep the original placements so you can count a detection only when it points to the right document and passage.
+
+Suppose you recover all 300 exact copies. For independent trials with the same probability $p$ of missing a copy, the chance of this result is $(1-p)^{300}$. Setting that probability to $0.05$ gives the one-sided 95\% upper confidence bound
+\[
+ p_{\rm upper}=1-0.05^{1/300}\simeq0.00994.
+\]
+The bound applies to the specific distribution of exact copies used in this experiment. For instance, if you used 300 versions of a single question with the same unusual phrase, the search could rely on that phrase every time. You would have little evidence about the recall on other questions. Vary the questions as well as the hosts.
+
+To estimate precision, draw a separate sample of the hits from the original collection. Ask the reviewers to distinguish a shared convention, such as the wording of the instructions to an examinee, from a shared worked answer. If the false matches are concentrated in the instructions, index the question body and the choices separately. Freeze the rule and repeat the sensitivity experiment with new questions before using it to assign exclusions.
+
+\input{chapters/catalog}
+
+\part{Tokenisation and Writing Systems}
+\chapter{Subword Tokenisation Algorithms, Invertibility and Vocabulary Scaling}\label{d:tokens}
+
+Suppose I have made a list of the words and bus numbers in the first edition of the guide. I have given each entry an identifier, as we did for \emph{left} and \emph{right}. You bring me a revised edition in which bus 38 has taken over the route of bus 36. The number 38 does not occur in my list. What do I give the model?
+
+I can reserve an identifier for an unknown word. In that case the first new bus number and every subsequent new bus number will have the same identifier. Ask me to reconstruct the revised guide from the identifiers. Even if you tell me that the missing word is a bus number, I cannot tell you which bus to take.
+
+I could add 38 to my list, which is sensible while we are still preparing the vocabulary. Suppose, however, that we have already trained the model. Where is the row of the embedding table for this new identifier, and what logit should the model assign it at the output? Adding an entry to a dictionary takes one line of code, whereas the parameters associated with that entry have yet to be learnt.
+
+There is a way of writing 38 using entries we may already have. Give the model the identifier of \texttt{3} followed by that of \texttt{8}. In this representation the probability of the continuation, up to the end of the number, involves the product
+\[
+ q_\theta(\texttt{3}\mid h)\,
+ q_\theta(\texttt{8}\mid h,\texttt{3}),
+\]
+where $h$ is the preceding text. If we require that the number end here, we must include the probability of the following separator as well. The digits may have occurred in many other numbers. Nothing about the spelling of 38 tells the model that this bus now stops at the park. It still has to learn that association from the revised guide.
+
+The program that converts a string into a sequence of identifiers is the \emph{tokeniser}. We distinguish fitting its vocabulary on a sample of text, applying the fitted rules to a new string and recovering the original bytes from the identifiers. Throughout a pretraining run the vocabulary stays fixed: changing the meaning of an identifier halfway through training leaves the corresponding embedding row holding features learnt under the old convention.
+
+\section{Reversible Byte Encodings and Pre-Tokenisation Regexes}
+
+A file supplies bytes, each consisting of eight bits with $2^8=256$ possible values. In UTF-8, the digits in \texttt{38} have byte values 51 and 56, as \texttt{list("38".encode("utf8"))} confirms; the numerical value thirty-eight plays no part in encoding text, which preserves the distinction between route codes \texttt{038} and \texttt{38}.
+
+Let $x$ be a byte string, $T$ an encoder mapping byte strings to integer sequences and $R$ the corresponding decoder. Lossless encoding requires $R(T(x))=x$ across the input domain. When a Unicode normaliser $N$ precedes encoding, the identity weakens to $R(T(N(x)))=N(x)$, collapsing distinct byte sequences that share a normal form. Settle whether your downstream tasks permit that collapse before fitting a vocabulary.
+
+Starting from a base alphabet of all 256 raw bytes guarantees complete coverage without an unknown-token fallback, while learnt merges abbreviate recurring byte sequences. Because an individual token may end in the middle of a multi-byte UTF-8 character, a decoder must concatenate the byte pieces before decoding UTF-8, buffering any trailing incomplete scalar during streaming output rather than emitting \texttt{\texttt{U+FFFD}} replacement characters at token boundaries. Reserve dedicated control identifiers (such as document start, turn delimiters or media placeholders) outside the text merge table and inject them structurally in the caller so an article discussing tokenisation can still spell the literal characters of a control tag as ordinary text.
+
+\subsection{Pre-Tokenisation Boundaries, Digit Splitting and Glitch Tokens}
+
+Unrestricted merges across raw corpus bytes produce damaging vocabulary entries: high-frequency words fuse with trailing punctuation (\texttt{"park."}, \texttt{"park,"}, \texttt{"park?"}), consuming separate vocabulary rows for every punctuation mark and obscuring shared stems. Following GPT-2~\cite{gpttwo}, modern byte-level tokenisers first split raw text into non-merging chunks using a regular expression (the \emph{pre-tokeniser}) before running subword merges inside each chunk:
+\begin{itemize}
+\item \textbf{Contractions, Words and Leading Spaces.} Expressions such as GPT-4's \texttt{cl100k\_base} and the Llama~3 / SmolLM3 pre-tokenisers~\cite{llama,smolplay} isolate English contractions (\texttt{'s}, \texttt{'t}, \texttt{'re}, \texttt{'ll}), attach at most one leading space to an adjacent letter sequence (\texttt{" park"}), and prevent merges across newlines or punctuation-to-letter boundaries.
+\item \textbf{Whitespace Runs in Source Code.} Early tokenisers that collapsed consecutive spaces into individual space tokens spent four tokens on every Python indentation level, halving effective context length on code. Grouping consecutive whitespace runs up to lengths $2,4,8,16$ preserves indentation efficiency without allowing spaces to merge into identifiers.
+\item \textbf{Digit Splitting for Arithmetic.} Allowing arbitrary digit sequences to merge creates irregular chunks (\texttt{"384"}, \texttt{"19"}, \texttt{"2026"}), forcing a model performing column addition to learn place value across inconsistent token widths. Gemma and DeepSeek split every digit individually (\texttt{\textbackslash p\{N\}}), whereas Llama~3 and Qwen group digits in chunks of one to three (\texttt{\textbackslash p\{N\}\{1,3\}}), aligning cleanly with thousands separators while saving sequence length on long numeric tables~\cite{llama,ds,smolplay}.
+\item \textbf{Glitch Tokens and Hardware-Aligned Vocabulary Padding.} When a tokeniser is fitted on raw web data containing repetitive scrapes (such as Reddit usernames or hexadecimal logs) that are later filtered out of the pretraining corpus, those vocabulary IDs never receive gradient updates; their embeddings remain near random initialisation and trigger erratic completions (\texttt{"glitch tokens"}) if encountered at inference. Always fit the tokeniser on the \emph{filtered} pretraining distribution, audit zero- or near-zero-frequency token IDs before launching the run, and pad the final vocabulary size $|V|$ up to a multiple of $64$ or $128\times\text{TP}$ (where $\text{TP}$ is the tensor-parallel degree) so the output logit projection $ZW_{\text{out}}$ executes full Tensor Core tiles without boundary-padding overhead~\cite{meglm,smolplay}.
+\end{itemize}
+
+\section{Byte-Pair Encoding and Priority-Queue Merging}
+
+Why learn a vocabulary when 256 bytes already encode every file? In a fixed context window of $T$ positions, a three-times longer spelling pushes a table heading out of reach before the decoder reaches the bottom row and multiplies quadratic attention work inside the document by nine (Section~\ref{math:attflops}).
+
+Byte-pair encoding (BPE) originated as a general data-compression scheme by Gage~\cite{dgage}, was adapted to open-vocabulary neural machine translation over Unicode characters with end-of-word markers by Sennrich, Haddow and Birch~\cite{dbpe}, and was reformulated directly over raw UTF-8 bytes by Radford et al.~\cite{gpttwo} for GPT-2. Let us trace byte-level BPE by hand on a toy corpus containing four occurrences of \texttt{low} and two of \texttt{lower}, forbidding merges across word boundaries.
+
+The pair \texttt{lo} occurs in both words and therefore contributes $4+2=6$ occurrences. So does \texttt{ow}. The pairs \texttt{we} and \texttt{er} occur only in \texttt{lower}. To settle the tie I take the smaller pair of identifiers in dictionary order. The byte values of \texttt{l}, \texttt{o} and \texttt{w} are 108, 111 and 119 respectively. Thus $(108,111)$ precedes $(111,119)$. I give \texttt{lo} the first unused identifier, 256.
+
+\begin{center}\small
+\begin{tabular}{lll}\toprule
+Stage & \texttt{low} & \texttt{lower}\\\midrule
+Bytes & $108,\ 111,\ 119$ & $108,\ 111,\ 119,\ 101,\ 114$\\
+After joining \texttt{l} and \texttt{o} & $256,\ 119$ & $256,\ 119,\ 101,\ 114$\\
+After joining \texttt{lo} and \texttt{w} & $257$ & $257,\ 101,\ 114$\\\bottomrule
+\end{tabular}
+\end{center}
+
+What happened to the six occurrences of \texttt{ow}? There is no longer a separate \texttt{o} in either word. If we took the next pair from the original list of frequencies, we might choose a substitution we could never apply. Count the adjacent pairs again in the middle row. The most frequent pair is now $(256,119)$. The last row gives the result of replacing it by 257.
+
+Let us stop fitting here and encode \texttt{lowest}. Begin with its bytes and apply the substitutions in the order in which we learnt them. The first produces $256,119,101,115,116$ and the second produces $257,101,115,116$. To go back, look up the bytes of each piece and concatenate them. The word \texttt{lowest} was absent from the sample. We were still able to encode it and recover it exactly.
+
+The following Python program treats each supplied byte string as a unit across whose boundary a merge is forbidden. Each replacement scans from left to right so that overlapping occurrences do not consume a byte twice. For example, \texttt{aaa} contains two positions at which \texttt{aa} starts but admits just one substitution.
+
+\begin{lstlisting}[language=Python,caption={A Byte Pair Encoder for Small Experiments}]
+from collections import Counter
+
+def merge(row, pair, symbol):
+    out = []
+    i = 0
+    while i < len(row):
+        if tuple(row[i:i+2]) == pair:
+            out.append(symbol)
+            i += 2
+        else:
+            out.append(row[i])
+            i += 1
+    return out
+
+def fit(units, steps):
+    rows = [list(x) for x in units]
+    vocab = [bytes([i]) for i in range(256)]
+    rules = []
+    for _ in range(steps):
+        n = Counter(p for r in rows for p in zip(r, r[1:]))
+        if not n:
+            break
+        pair = min(n, key=lambda p: (-n[p], p))
+        a, b = pair
+        rows = [merge(r, pair, len(vocab)) for r in rows]
+        rules.append(pair)
+        vocab.append(vocab[a] + vocab[b])
+    return vocab, rules
+
+def encode(unit, rules):
+    row = list(unit)
+    for symbol, pair in enumerate(rules, start=256):
+        row = merge(row, pair, symbol)
+    return row
+
+v, rules = fit([b"low"]*4 + [b"lower"]*2, 2)
+ids = encode(b"lowest", rules)
+assert ids == [257, 101, 115, 116]
+assert b"".join(v[i] for i in ids) == b"lowest"
+\end{lstlisting}
+
+The didactic encoder above replays all $|R|$ learnt rules in $O(|R|\cdot|u|)$ time per pre-tokenised chunk $u$, and its trainer recounts every pair from scratch at each merge. Production engines such as \texttt{tiktoken} and Hugging Face \texttt{tokenizers} exploit two exact algorithmic speedups (verified for equivalence in \texttt{code/frontier\_checks.py}):
+\begin{enumerate}
+\item \textbf{Rank-Priority Encoding in $O(|u|\log|u|)$ Time.} Store the learnt merge list as a hash table mapping each merged pair $(a,b)$ to its integer rank $r(a,b)\in\{0,\ldots,|R|-1\}$. Represent the current chunk $u$ as a doubly linked list of tokens and push every adjacent pair present in the hash table onto a min-heap keyed by rank. Repeatedly pop the lowest-rank pair, verify via list pointers that neither endpoint has already been consumed by an earlier merge (lazy deletion), fuse the two nodes into $a\Vert b$, and push the at most two newly formed neighbour pairs onto the heap. Because each merge removes one node from a list of initial length $|u|$, at most $|u|-1$ merges occur.
+\item \textbf{Heap-Indexed Corpus Training and WordPiece Likelihood Merges.} During vocabulary fitting, aggregate identical pre-tokenised words with their corpus multiplicities first so \texttt{" the"} is stored once with count $c_w$ rather than scanned millions of times. Maintain a max-heap of global pair counts together with inverted lists of words containing each pair; merging $(a,b)$ updates counts only at the immediate left and right neighbours of $(a,b)$. Notice that BPE's greedy criterion maximises raw pair count $c(ab)$, whereas \emph{WordPiece}~\cite{dwordpiece,bert} merges the pair maximising the unigram log-likelihood gain, proportional to pointwise mutual information $c(ab)/\bigl(c(a)c(b)\bigr)$, preferring rare strongly coupled stems over pairs of ubiquitous single letters.
+\end{enumerate}
+
+\section{Unigram Language-Model Tokenisation and Expectation-Maximisation}
+
+Once we have a vocabulary, a string may admit many distinct segmentations. BPE settles the choice deterministically by merge rank. Suppose instead that each candidate subword $v\in V$ carries a unigram probability $q(v)>0$ with $\sum_{v\in V}q(v)=1$, and we either seek the highest-probability segmentation or want to learn both $V$ and $q$ directly from a probabilistic objective, as in SentencePiece Unigram~\cite{dsentpiece}.
+
+Look at Figure~\ref{d:paths}. The numbers mark boundaries. Moving from 0 to 3 consumes the bytes in \texttt{abc}. We can now take \texttt{d} and \texttt{e} separately. To use \texttt{cde} we should have stopped at 2. We cannot use the same \texttt{c} twice.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1.7cm,>=Latex,font=\small]
+\foreach \i in {0,...,5}
+ \node[draw=ink,circle,inner sep=2.5pt] (v\i) at (\i,0) {\i};
+\foreach \i/\j/\c in {0/1/a,1/2/b,2/3/c,3/4/d,4/5/e}
+ \draw[->] (v\i) -- node[below]{\texttt{\c}} (v\j);
+\draw[->,ochre] (v0) to[bend left=28] node[above]{\texttt{abc}} (v3);
+\draw[->,thick,teal] (v0) to[bend right=42] node[below]{\texttt{ab}} (v2);
+\draw[->,thick,teal] (v2) to[bend right=42] node[below]{\texttt{cde}} (v5);
+\end{tikzpicture}
+\caption{Byte boundaries for \texttt{abcde}. Taking the longest initial piece leaves two single bytes. The lower path spells the same string with fewer pieces.}\label{d:paths}
+\end{figure}
+
+In a \emph{unigram} model each piece $v$ has a probability $q(v)$ independent of its neighbours. Let each of the individual letters have probability $0.1$, let $q(\texttt{abc})=0.3$ and give \texttt{ab} and \texttt{cde} probability $0.1$ each. These probabilities sum to one. For a path multiply the probabilities along its edges. We can enumerate the possibilities in this example.
+\begin{center}
+\begin{tabular}{lrl}\toprule
+Pieces & Product & Calculation\\\midrule
+\texttt{abc d e} & $0.003$ & $0.3(0.1)^2$\\
+\texttt{ab cde} & $0.01$ & $(0.1)^2$\\
+\texttt{ab c d e} & $0.0001$ & $(0.1)^4$\\
+\texttt{a b cde} & $0.001$ & $(0.1)^3$\\
+\texttt{a b c d e} & $0.00001$ & $(0.1)^5$\\\bottomrule
+\end{tabular}
+\end{center}
+The spaces show the boundaries I chose. They are absent from the input. Starting with the most probable piece gives a smaller product than starting with \texttt{ab}.
+
+A long string may admit far too many paths to list. Consider the last edge into boundary 5. If it is \texttt{cde}, we need the best spelling up to boundary 2. If it is \texttt{e}, we need the best spelling up to boundary 4. Why can we discard every other spelling of each prefix? Whichever spelling we used to get to 2, we shall multiply its product by the same $q(\texttt{cde})$. This is where we used independence. With a language model whose probability for the next piece depends on the previous pieces, this argument would fail.
+
+Let $F(j)$ be the least negative logarithm of a path product up to boundary $j$. The empty path has product one and cost zero. Write $x_{i:j}$ for the bytes starting at $i$ and ending just before $j$, and $V$ for the vocabulary. Appending a piece multiplies the product and hence adds its negative logarithm to the cost. Our argument about the last edge gives
+\[
+ F(0)=0,\qquad
+ F(j)=\min_{\substack{0\le i<j\\x_{i:j}\in V}}
+ \left(F(i)-\log q(x_{i:j})\right).
+\]
+Compute the entries in increasing order of $j$, using infinity if no path reaches $j$. With each entry store an $i$ attaining the minimum. In the example, the best product up to 2 is $0.1$ and up to 4 it is $0.03$. Multiplying each by $0.1$ gives the alternatives at 5. The stored predecessor of 5 is therefore 2 and that of 2 is 0. Reading the edges in forward order gives \texttt{ab cde}. This method of reusing the solutions of the prefix problems is called \emph{dynamic programming}. With cost one per edge it would give a shortest spelling.
+
+Kudo~\cite{duni} introduces \emph{subword regularisation} by sampling a segmentation $z=(v_1,\ldots,v_m)\in\mathcal S(x)$ at training time rather than committing exclusively to the Viterbi path, exposing the network to multiple subword decompositions of rare and inflected words. Crucially, sampling carries an inverse-temperature smoothing exponent $\alpha\in(0,1]$:
+\[
+ P_\alpha(z\mid x)=\frac{\bigl(\prod_{k=1}^{|z|}q(v_k)\bigr)^\alpha}{\sum_{z'\in\mathcal S(x)}\bigl(\prod_{u\in z'}q(u)\bigr)^\alpha}.
+\]
+At $\alpha\to\infty$ the distribution collapses onto the deterministic Viterbi segmentation; at $\alpha=1$ it samples proportionally to the raw unigram product (which in a large vocabulary is still heavily peaked on the single top path); and setting $\alpha\in[0.1,0.5]$ flattens the distribution enough for alternative morphological splits to appear regularly during training. Replacing $q(v)$ by $q(v)^\alpha$ in the forward recursion
+\[
+ Z_\alpha(0)=1,\qquad Z_\alpha(j)=\sum_{\substack{0\le i<j\\x_{i:j}\in V}} Z_\alpha(i)\,q(x_{i:j})^\alpha
+\]
+lets backward stochastic traceback draw an exact sample from $P_\alpha(\cdot\mid x)$ in $O(|x|\cdot L_{\max})$ time: from boundary $j$, select predecessor $i$ with probability $Z_\alpha(i)q(x_{i:j})^\alpha/Z_\alpha(j)$ and repeat until $i=0$.
+
+\subsection{Learning Unigram Weights and Pruning the Vocabulary via EM}
+
+How does SentencePiece~\cite{dsentpiece} learn the probabilities $q(v)$ and shrink a large seed inventory $V_0$ (initialised from frequent substrings via a suffix array plus all atomic characters or bytes) down to a target vocabulary size $|V|$? Given a corpus of strings $\{x^{(s)}\}_{s=1}^M$, the marginal log-likelihood of the corpus summing over all latent segmentations $z\in\mathcal S(x^{(s)})$ is
+\[
+ \mathcal L(q)=\sum_{s=1}^M\log P(x^{(s)}\mid q)
+ =\sum_{s=1}^M\log\left(\sum_{z\in\mathcal S(x^{(s)})}\prod_{v\in z}q(v)\right).
+\]
+Maximising $\mathcal L(q)$ with respect to $q$ uses Expectation-Maximisation (EM), verified step by step in \texttt{code/frontier\_checks.py}:
+\begin{enumerate}
+\item \textbf{E-Step (Forward-Backward Posterior Expected Counts).} For each string $x$ of length $n$, compute forward sums $\alpha_j=\sum_{i<j:\,x_{i:j}\in V}\alpha_i q(x_{i:j})$ from $\alpha_0=1$ and backward sums $\beta_i=\sum_{j>i:\,x_{i:j}\in V}q(x_{i:j})\beta_j$ from $\beta_n=1$ (accumulated in log space via \texttt{logsumexp} to prevent underflow). Every valid path through piece $x_{i:j}=v$ factors into a prefix to $i$, the edge $v$, and a suffix from $j$, so the posterior probability that $x_{i:j}$ appears in a random segmentation of $x$ is $\alpha_i q(v)\beta_j/\alpha_n$. Summing over all corpus occurrences yields the expected count
+ \[
+  c(v)=\sum_{s=1}^M\frac{1}{\alpha_{n_s}^{(s)}}\sum_{\substack{0\le i<j\le n_s\\x_{i:j}^{(s)}=v}}\alpha_i^{(s)}q(v)\beta_j^{(s)}.
+ \]
+\item \textbf{M-Step.} Maximising $\sum_{v\in V}c(v)\log q(v)$ subject to $\sum_{v\in V}q(v)=1$ sets $q^{\text{new}}(v)=c(v)/\sum_{u\in V}c(u)$ (or $\max(\psi(c(v))-\psi(\sum_u c(u)),\,\text{floor})$ under a Dirichlet prior using the digamma function $\psi$, which softly sparsifies rare pieces). Each EM cycle satisfies $\mathcal L(q^{\text{new}})\ge\mathcal L(q)$ by Jensen's inequality.
+\item \textbf{Loss-Delta Vocabulary Pruning.} After two to four EM iterations at the current inventory, estimate the corpus log-likelihood drop $\Delta\mathcal L_v$ incurred by removing each non-atomic piece $v\in V$ and forcing its expected occurrences $c(v)$ to be re-spelt using the remaining pieces $V\setminus\{v\}$ (approximated rapidly by comparing $\log q(v)$ with the Viterbi alternative $\log P_{\text{alt}}(v\mid V\setminus\{v\})$, weighted by $c(v)$). Retain all atomic bytes/characters so coverage never breaks, discard the bottom $20\%$ of non-atomic pieces with the smallest $\Delta\mathcal L_v$, and repeat EM-plus-pruning until $|V|$ reaches the target budget.
+\end{enumerate}
+
+In the executable check below we verify exact Viterbi and forward-sum dynamic programming at $\alpha=1$:
+\begin{lstlisting}[language=Python,caption={The Best Spelling and the Sum Over Spellings}]
+from math import isclose
+
+x = b"abcde"
+q = {bytes([c]): .1 for c in x}
+q.update({b"abc": .3, b"ab": .1, b"cde": .1})
+assert isclose(sum(q.values()), 1)
+best, total, prev = [1.], [1.], [None]
+for j in range(1, len(x) + 1):
+    edges = [(i, q[x[i:j]]) for i in range(j) if x[i:j] in q]
+    value, parent = max((best[i]*w, i) for i, w in edges)
+    best.append(value)
+    prev.append(parent)
+    total.append(sum(total[i]*w for i, w in edges))
+
+pieces = []
+j = len(x)
+while j:
+    i = prev[j]
+    pieces.append(x[i:j])
+    j = i
+assert pieces[::-1] == [b"ab", b"cde"]
+assert isclose(total[-1], .01411)
+\end{lstlisting}
+
+Here every individual byte of the example occurs in the vocabulary. Consequently the list \texttt{edges} is never empty. Try changing the weight of \texttt{abc} to $0.5$ and that of each individual letter to $0.06$, leaving the other weights alone. The weights still sum to one. Before running the program, work out whether the best path changes and what you will have to change in the last assertion.
+
+\subsection{Groups of Bytes in a Language Model}
+
+A byte model can also learn how to group bytes for computation. In the Byte Latent Transformer~\cite{dblt}, a small model estimates the uncertainty of the next byte and the architecture groups bytes into patches of variable size. The large transformer operates on patch representations. For a fair cost comparison include the byte encoder, the prediction of boundaries and the byte decoder. A boundary used for prediction at time $t$ must be computable from information available at that time. A partition that uses the future continuation to decide the length of the current patch can reveal information about the target.
+
+\section{A Vocabulary Budget}
+
+Suppose we add \texttt{lowest} to the vocabulary. On input we look up a vector of $d$ numbers for it. At the output we need a logit for \texttt{lowest} even when the next word turns out to be \texttt{seat}. We can take the dot product of the current representation with the same vector we used for input. Using one matrix in both places is called \emph{tying} the weights; its backward pass sums the gradient contributions from both uses.
+
+Write $V$ now for the size of the vocabulary. The shared table has $V$ rows of width $d$, or $Vd$ parameters. Increasing $V$ from 32000 to 128000 at $d=1024$ adds $98\,304\,000$ parameters. If you intended to fit the entire model in 300 million parameters, the larger table alone takes $43.7\%$ of the budget. At width 8192 it takes about $1.05$ billion parameters, or $1.5\%$ of 70 billion. Even for the latter model you still have to compute the scores of the vocabulary at each predicted position. Each additional score requires $d$ multiplications and $d-1$ additions. Computing all the scores in this way therefore costs about $2d(128000-32000)$ additional floating point operations per predicted position. Tying the table saves storage. We still have to do the dot products.
+
+Measure the number of tokens per document separately for each language and script. For a passage of 6000 bytes, an encoding averaging three bytes per token fits in 2048 positions. One averaging two bytes per token needs 3000 positions. A change in the vocabulary can therefore determine whether the model sees a question and the passage that answers it in the same example.
+
+Let $L$ be the sum of the negative natural logarithms of the probabilities of the canonical tokens of a held-out sample, with $B$ original bytes. Its coding cost in bits per byte is $L/(B\log 2)$. Compare the same bytes, with the same policy for resets, context and document ends. For a reversible tokeniser this counts the cost of encoding the chosen segmentation, which need not equal the negative log probability of the string summed over all token sequences that decode to it. If a normaliser discarded accents, you would also have to encode the lost information to recover the original bytes.
+
+For comparisons across languages, add a parallel set in which each passage has a checked translation: a byte is a unit of storage, whereas a translated instruction estimates how many complete tasks fit in a context window. Wang~\cite{dwang} reports $22.9\%$ fewer training steps on the Chinese side of a paired corpus with separate 72,000-piece BPE vocabularies for Chinese and English, where translation direction and document selection form part of the measurement. In a separate study of 39 one-billion-parameter models, von Rad et al.~\cite{drad} found that improving vocabulary allocation increased alignment between internal representations with little change in cross-language transfer. If a passenger reads a guide in one language and asks for directions in another, include that cross-lingual task directly in the vocabulary ablation.
+
+\input{chapters/scripts}
+\input{chapters/adaptive}
+\input{chapters/east}
+\input{chapters/indic}
+\input{chapters/epigraphy}
+
+\part{Training Examples, Streaming Pipelines and Data Mixtures}
+\chapter{Document Packing, Streaming Shards and Multimodal Records}\label{d:pack}
+
+The sampler has selected a guide. The program that trains the model expects a rectangular array, with a common row length for all the examples in a batch. The last page of the guide may leave most of a row empty. Can we put the beginning of the next guide in this space without changing what the model learns from either guide?
+
+We need to settle which token supplies the answer at each position and which earlier tokens the model may consult. An error in either decision will change the experiment. Let us begin with a short guide containing the tokens $a,b,c,d,e$. Add a beginning symbol $B$ and an end symbol $E$, and shift as we did for the booking log.
+\[
+\begin{array}{c|cccccc}
+\text{input} & B&a&b&c&d&e\\
+\text{target}& a&b&c&d&e&E
+\end{array}
+\]
+Here I count the end prediction in the budget. I construct these pairs within each document before concatenating examples. There is then no position at which the last token of a guide has to predict the beginning symbol of an unrelated program.
+
+\section{Boundaries in a Packed Sequence}
+
+The operation of fitting independent examples together in a row is called \emph{packing}. Try it first with directions to the park followed by directions to the lake. Change all the bus numbers in the first instruction and leave the second alone. With the model parameters fixed I would expect exactly the same predictions for the lake. If you only check that no target straddles the join, you have yet to rule out a dependence of the second instruction on the first through attention.
+
+Suppose two examples occupy three and four positions in one tensor. Let $g_i$ denote the example identifier at input position $i$. For independent documents the additive mask on a query at $i$ and a key at $j$ is
+\[
+ M_{ij}=\begin{cases}0&j\le i\text{ and }g_j=g_i,\\
+ -\infty&\text{otherwise}.\end{cases}
+\]
+Reset the position within each example if you want the result of running it on its own. A separator token by itself leaves the first example visible to the second. That can be appropriate when one page continues another and inappropriate when the two pages refer to entirely different cities.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=.49,font=\small]
+\foreach \s/\titletext in {0/Ordinary causal mask,12/Independent documents}{
+ \begin{scope}[xshift=\s cm]
+ \foreach \i in {0,...,6}{
+  \foreach \j in {0,...,\i}{
+    \fill[teal!70] (\j,-\i) rectangle +(1,-1);
+  }}
+ \ifnum\s=0
+  \fill[ochre!70] (0,-3) rectangle (3,-7);
+ \else
+  \fill[white] (0,-3) rectangle (3,-7);
+ \fi
+ \draw[ink!40] (0,-7) grid (7,0);
+ \draw[thick] (3,0) -- (3,-7) (0,-3) -- (7,-3);
+ \node[above] at (3.5,.2) {\titletext};
+ \end{scope}}
+\end{tikzpicture}
+\caption{Allowed keys in each query row. The twelve entries at the lower left of the first mask allow the second example to read the first.}
+\end{figure}
+
+For a kernel that accepts sequences of unequal lengths, pass the cumulative offsets $[0,3,7]$ and specify causal attention within each interval. The number of allowed pairs falls from $7\cdot8/2=28$ to $3\cdot4/2+4\cdot5/2=16$. A dense implementation that applies the mask after multiplying the matrices still computes all 49 scores. Measure the time with the observed length distribution before charging only the 16 useful scores.
+
+\begin{lstlisting}[language=Python,caption={Independent Examples in One Flat Array}]
+def pack(docs, bos, eos):
+    inputs, labels, pos, offsets = [], [], [], [0]
+    for doc in docs:
+        inputs.extend([bos] + doc)
+        labels.extend(doc + [eos])
+        pos.extend(range(len(doc) + 1))
+        offsets.append(len(inputs))
+    return inputs, labels, pos, offsets
+
+x, y, p, off = pack([[1, 2], [3, 4, 5]], 10, 11)
+assert x == [10, 1, 2, 10, 3, 4, 5]
+assert y == [1, 2, 11, 3, 4, 5, 11]
+assert p == [0, 1, 2, 0, 1, 2, 3]
+assert off == [0, 3, 7]
+\end{lstlisting}
+
+Pass these labels directly to a loss that takes aligned logits and targets. A wrapper that shifts the labels internally would shift them twice. Test the complete program with dropout disabled. Compare the logits and the gradient of the summed loss on the packed pair with those on the two examples evaluated separately. Then replace the first document by a different one of the same length. The logits for the second should agree within the numerical tolerance of the kernel. If your model routes tokens to experts with a shared capacity limit, first remove that limit for this test. Two documents can compete for capacity even when their attention masks are disjoint.
+
+\section{Lengths and Truncations}
+
+For a window of eight positions, consider four examples of lengths $5,5,3,3$ including their beginning positions. Concatenating and cutting every eight positions splits the second example. Keeping documents intact in arrival order and closing a window whenever the next document fails to fit uses three windows. Pair each five with a three and you use two windows without a cut. Best-fit packing~\cite{dpack} places a document in the available window with the least remaining space after insertion. A bounded buffer limits how long any one document waits.
+
+\begin{lstlisting}[language={},caption={A Bounded Packing Buffer}]
+for each document in the shuffled stream:
+    split oversized documents by the chosen context rule
+    for each resulting example:
+        find the smallest free space that fits it
+        if no open window fits:
+            if the buffer is full: emit the oldest window
+            open a window
+        append to the selected or newly opened window
+        if full: emit that window
+emit all remaining windows with their valid lengths
+\end{lstlisting}
+
+For an oversized document, decide how much preceding text to carry across a cut. Suppose the capacity is 4096 aligned pairs. Use the last 512 input positions of the preceding window as context for the next 3584 new predictions. Mask the losses on the repeated pairs. The repeated inputs still cost computation. For a long document the ratio of processed positions to charged predictions tends to $4096/3584=8/7$. Keep the original shifted targets through the cut. Adding an end symbol at every artificial cut teaches the model that the guide ended there.
+
+Length also affects how much independent information a batch contains. To see this for one component of a gradient, write the contribution of position $t$ of document $i$ as $g_{it}=\mu+u_i+v_{it}$. Assume independent, centred document effects $u_i$ of variance $a$ and independent, centred residuals $v_{it}$ of variance $b$, independent of the $u_i$. Averaging $S$ positions from each of $B$ documents gives
+\[
+ \operatorname{Var}(\bar g)=\frac{a}{B}+\frac{b}{BS}.
+\]
+Each $u_i$ occurs $S$ times, so its coefficient is $1/B$. Each residual occurs once with coefficient $1/(BS)$. At fixed $BS$, doubling $S$ and halving $B$ doubles the first term. Guha~\cite{dnoise} examines this effect experimentally on short web documents and books. The independence assumptions here are a way of seeing why counting positions can fail. Estimate the variance on your own batches when changing the window length.
+
+\section{The Next Record After a Restart}
+
+I assign a serial number to every packed example before assigning it to a data replica. For $R$ replicas and $m$ examples per replica, one update consumes a consecutive interval of $Rm$ numbers. Replica $r$ takes offsets $r+jR$ for $0\le j<m$. Replicas cooperating on the same tensor share the example. Counting each of them as a new data replica would skip records.
+
+For an online packer the state at the end of an update includes the source permutations and their offsets, the random choices still needed to select sources, every partially filled window and any unread suffix of a long document. A prefetched batch may have advanced the reader beyond the last committed update. Either save the queue or regenerate it from the state at the committed boundary. With an offline packing plan you can instead save the plan identifier and the first unconsumed serial number.
+
+Test recovery by interrupting the reader after prefetch and before the next update. On resumption compare the ordered document identifiers, offsets, target masks and per-source counts for several updates with an uninterrupted run. Repeat with a different number of reader processes. If you change the number of data replicas, preserve the global interval per update whenever you want the same batches. Floating point reductions in a different order can still change the resulting parameters.
+
+\section{The Last Batch}
+
+A useful way to check the end of a run is to stop a small replay after an awkward number of targets. Suppose two replicas have a capacity of eight positions each and the remaining allocation is eleven targets. One replica can use eight positions and the other three. A mean of the two local means would give each target on the second replica $8/3$ times the weight of a target on the first. To obtain the mean of all eleven losses, sum the losses locally, sum the valid counts globally and divide the global loss sum by eleven.
+
+In a system that averages gradients across the two replicas, backpropagate twice the local loss sum divided by eleven on each replica. The factor of two cancels the average. For an empty replica use a differentiable zero that still participates in the collective operation. Use a separate convention for a globally empty batch. Skipping the update also has to skip the advance of a schedule indexed by the number of valid targets.
+
+If an update accumulates several batches, the denominator is the total valid count for the entire update. You can read the masks in advance or accumulate gradients of sums and normalise once before clipping. As a test, use the same eleven examples on a single replica in one batch and compare the gradients, including a run in which all valid examples land on a single replica.
+
+\subsection{Target Accounting by Source Offset}
+
+Number the targets of the short guide at the beginning of this chapter from zero. Give the end symbol its own offset. On the first pass through the guide I expect exactly the offsets $0,1,2,3,4,5$. Suppose the first window scores $0,1,2$ and the next scores $2,3,5$. I still have six terms in my loss. Sorting the offsets tells me immediately that I scored $c$ twice and omitted $e$.
+
+I would give each occurrence of a document in the sampling plan a serial number. A repeated visit to the same guide then has a different serial number, while the two windows of one visit agree. On a small replay you can compare the multisets directly.
+\begin{lstlisting}[language=Python,caption={A Repeated Target and a Missing Target}]
+from collections import Counter
+
+expected = Counter((17, i) for i in range(6))
+scored = Counter((17, i) for i in [0, 1, 2, 2, 3, 5])
+assert sum(expected.values()) == sum(scored.values())
+assert scored - expected == {(17, 2): 1}
+assert expected - scored == {(17, 4): 1}
+\end{lstlisting}
+Construct the expected offsets from the sampling plan and the original record lengths. If you derive them from the windows returned by the reader, a missing window can disappear from both sides of your test. In a long run I keep the totals by source and repeat the more expensive comparison on selected intervals, particularly those straddling a restart.

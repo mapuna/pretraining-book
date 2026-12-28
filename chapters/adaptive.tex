@@ -1,0 +1,81 @@
+\section{Multilingual Vocabulary Scaling Laws and Compute Break-Even}\label{tok:adaptive}
+
+A designer of a 350-million-parameter decoder proposes doubling its vocabulary from 65,536 to 131,072 entries after measuring an eight per cent reduction in token count on a multilingual corpus, expecting the training run to finish sooner. Let us check both the floating-point break-even arithmetic and the isoFLOP scaling law for vocabulary size.
+
+\subsection{Position-Reduction Thresholds Under Fixed Windows and Intra-Document Masking}
+
+Write $W$ for the training work per position with the old table. With hidden width $d$, another $\Delta V$ dense output rows cost approximately $2d\Delta V$ operations in the forward pass. The derivatives with respect to the hidden states and weights require two more products of the same size. Tying the input and output tables saves storage. It still leaves all three products in the training step.
+
+To see where the factor of six in the calculation below comes from, put the representations at the predicted positions in the rows of a matrix $H$. Let $A$ contain just the additional vocabulary rows. The new columns of scores are $Y=HA^\top$. If $G$ is the derivative of the loss with respect to these scores, the contributions to the derivatives of $H$ and $A$ are $GA$ and $G^\top H$. In each product a position, a coordinate and a new word meet once. Each meeting requires a multiplication and an addition, up to the initial addition in a sum.
+
+I have assumed that we leave the rest of the model alone. At width 1024 the extra rows alone add $65{,}536(1024)=67{,}108{,}864$ parameters. If the proposed model must still fit the original parameter allowance, I would first ask which layers you intend to make smaller. Their cost will have to be changed in the calculation too.
+
+Suppose the expanded vocabulary shortens the corpus token count by fraction $s\in(0,1)$. Under unmasked fixed-window packing of length $T=4096$, non-output per-token work $W$ stays constant, so reducing total floating-point work on the same documents requires
+\[
+ (1-s)(W+6d\Delta V)<W
+ \quad\Longleftrightarrow\quad
+ s>\frac{6d\Delta V}{W+6d\Delta V}.
+\]
+Remember from Section~\ref{math:attflops} how intra-document causal masking modifies this bound when $W=W_{\text{proj}}+W_{\text{attn}}(T_{\text{doc}})$ separates linear projections from intra-document quadratic attention: shortening each document by $(1-s)$ scales linear work by $(1-s)$ and intra-document attention work by $(1-s)^2$, lowering total document compute whenever
+\[
+ (1-s)\bigl(W_{\text{proj}}+6d\Delta V\bigr)+(1-s)^2 W_{\text{attn}}(T_{\text{doc}}) < W_{\text{proj}}+W_{\text{attn}}(T_{\text{doc}}).
+\]
+On long documents where $W_{\text{attn}}$ is substantial, the true compute break-even threshold is strictly smaller than the fixed-$W$ ratio below. Table entries apply the conservative fixed-window threshold across the fourteen reference architectures A through N (Table~\ref{counts} in Chapter~\ref{scaling}), computed by \texttt{work} in \texttt{code/budget.py} at $T=4096$ above a 65,536-token baseline.
+
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+Design & Added weights (M) & Storage increase & Saving\\\midrule
+A &67.1&19.16\%&12.95\%\\
+B &100.7&14.28\%&10.53\%\\
+C &134.2&11.03\%&8.65\%\\
+D &201.3&6.67\%&5.63\%\\
+E &268.4&3.70\%&3.33\%\\
+F &335.5&2.60\%&2.38\%\\
+G &436.2&1.42\%&1.33\%\\
+H &536.9&.78\%&.74\%\\
+I &805.3&.53\%&.52\%\\
+J &1073.7&.28\%&.27\%\\\midrule
+K &268.4&.45\%&3.84\%\\
+L &402.7&.13\%&1.78\%\\
+M &536.9&.05\%&1.11\%\\
+N &536.9&.02\%&.80\%\\\bottomrule
+\end{tabular}
+\end{center}
+
+Eight per cent fails the fixed-window test for small dense decoders A through C, whereas on trillion-parameter sparse design N the added storage rounds to $0.02\%$ and break-even requires less than a $1\%$ token reduction. Notice that every scored target evaluates the entire dense output projection $6dV$ even when sparse routing activates only eight of 512 experts, so estimating break-even from total stored MoE parameters rather than active FLOPs $W$ would severely misstate the threshold.
+
+\subsection{Language-Specific Unigram Weights and Modular Output Heads}
+
+Suppose a piece occurs frequently inside Japanese compounds and seldom in the corresponding Chinese text. You may still want one embedding for it. LangMAP \cite{langmap} keeps one inventory and estimates different unigram probabilities for its members by language. For a span $x$ with possible segmentations $z$, compute
+\[
+ L_\ell(x)=\max_z \sum_{v\in z}\log q_\ell(v).
+\]
+Run the dynamic program in Chapter~\ref{d:tokens} with each distribution and select the best scoring segmentation across languages. Labels are useful for fitting the distributions. This decision rule can operate without a language tag at inference.
+
+Consider \texttt{ab} with probabilities $.2,.2,.5$ for \texttt{a}, \texttt{b} and \texttt{ab} under one distribution. The one-piece analysis wins $.5$ to $.04$. Under another distribution with $.45,.40,.05$ it loses $.05$ to $.18$. Both encoders can use exactly the same embedding rows. If a document alternates languages, choosing one distribution for the entire document can miss such local differences. Record the unit of selection. Allowing language switches at every byte creates spurious opportunities to overfit a noisy score; adding a switch penalty inside a dynamic program indexed by active language makes that trade-off explicit.
+
+MoTo~\cite{moto} instead fits language-specific BPE tokenisers while retaining their normalisation and pre-tokenisation rules, then merges identical surface pieces into shared identifiers across a union vocabulary, reporting gains in 18 of 21 languages. Before merging two surface strings, verify that both language decoders apply identical leading-whitespace conventions, or store the language decoder flag alongside the example.
+
+\subsection{Restricted Output Projections and Conditional Loss Shifts}
+
+Signe et al.~\cite{modtok} construct sub-tokenisers for language groups and restrict the output softmax to the active subset $S$ of a batch. Restricting logits $u_v$ to $S$ changes the cross-entropy benchmark: writing $p$ for the full-vocabulary softmax, any $y\in S$ satisfies
+\[
+ -\log p_S(y)=-u_y+\log\sum_{v\in S}e^{u_v}
+             =-\log p(y)+\log p(S).
+\]
+When $S$ carries total probability mass $p(S)=0.8$, the restricted negative log-likelihood is automatically $0.223$ nats lower on identical logits. Compare models across different vocabulary sizes or subset heads only through bits per UTF-8 byte on identical raw text, charging any language-routing decision explicitly via $\sum_{S\ni y}p(S\mid h)p(y\mid h,S)$.
+
+\subsection{IsoFLOP Vocabulary Scaling Laws and Learnt Token Boundaries}
+
+Even when an enlarged vocabulary \emph{increases} FLOPs per byte slightly, it can still win at fixed training compute if each token carries richer lexical predictability. Tao et al.~\cite{voc} fitted isoFLOP scaling curves across models from 33M to 3B parameters up to 500 billion characters, measuring validation quality by vocabulary-invariant bits per character, and established that the compute-optimal vocabulary size obeys a power law $V^*(C)\propto C^\gamma$ ($\gamma>0$): larger compute budgets warrant systematically larger vocabularies (rising from roughly $32\text{K}$ to $64\text{K}$ at sub-billion budgets to $128\text{K}$ to $256\text{K}$ in frontier runs such as Llama~3, DeepSeek-V3, Qwen3 and Gemma~3~\cite{llama,ds,qwen,gem3}), whereas sub-billion models over-allocated a $256\text{K}$ table starve backbone depth and under-train tail embeddings. Limisiewicz et al.~\cite{compute} complement this result across 988 Byte Latent Transformer runs from 50M to 7B parameters, finding that optimal bytes per dynamic latent patch \emph{decreases} as compute grows because larger budgets afford finer-grained byte processing where uncertainty spikes.
+
+Minixhofer et al.~\cite{implicit} study trainable neural tokenisers attached to existing subword backbones. Let a stochastic segmentation policy $\pi_\phi(z\mid x)$ sample reversible segmentations under objective $C(z,x)=-\log p_\theta(z)+\lambda|z|$; differentiating $\sum_z\pi_\phi(z\mid x)C(z,x)$ yields the score-function estimator
+\[
+ \nabla_\phi\mathbb E_{\pi_\phi}[C(z,x)]
+ =\mathbb E_{\pi_\phi}\bigl[(C(z,x)-b(x))\nabla_\phi\log\pi_\phi(z\mid x)\bigr],
+\]
+for any $z$-independent baseline $b(x)$ since $\sum_z\nabla_\phi\pi_\phi(z\mid x)=0$. Always charge the boundary network's FLOPs to the run budget and verify prefix KV-cache stability when suffixes grow.
+
+\subsection{Byte-Only, Pixel-Rendered and Serving-Energy Trade-Offs}
+
+Moryossef et al.~\cite{utf} operate directly on the 256 raw byte values with escaped control sequences, while Wang et al.~\cite{byt} combine byte-level transformers with hash n-gram embeddings and local pooling layers. Kesen et al.~\cite{pix} instead render text lines as pixel strips across 83 languages, improving included scripts while offering limited zero-shot transfer to unseen writing systems whenever missing font glyphs collapse distinct characters into identical tofu boxes (Section~\ref{tok:audit}). Finally, vocabulary fertility governs serving energy asymmetrically because prefill runs on dense matrix-matrix Tensor Core tiles whereas autoregressive decoding is memory-bandwidth-bound: in short-prompt measurements by Ruf and Detyniecki~\cite{energy}, one completion token consumed roughly $4.1$ to $4.5$ joules versus $0.02$ to $0.05$ joules per prompt token, meaning a multilingual tokeniser with $3\times$ higher fertility triples both decode latency and energy per answered query.

@@ -1,0 +1,95 @@
+\section{Indic Abugidas, Aksharas and Constrained Grapheme Vocabularies}\label{tok:indic}
+
+A student points to the word \sampleglyph{hi} in a Hindi primer and asks why one program finds three units, a second five and a third fifteen. Before fitting a vocabulary you can account for all three answers: three extended grapheme clusters, five Unicode scalar values and fifteen UTF-8 bytes, while a learnt subword segmentation need coincide with none of them.
+
+\begin{scriptrows}
+\tableinput chapters/southrows.tex
+\end{scriptrows}
+
+Columns follow Section~\ref{tok:audit}, including Perso-Arabic Urdu alongside Brahmic scripts so Hindi and Urdu spellings of \emph{book} form a direct cross-script pair. Notice that because several rows are self-names of languages frequently repeated in multilingual website menus, single-token entries under B overstate compression on ordinary running prose.
+
+\subsection{Aksharas, Virama Conjuncts and Nukta Offset Drift}
+
+A consonant letter in Devanagari can carry an inherent vowel. A dependent vowel sign changes it. A virama suppresses it, and a sequence of consonants joined in writing may appear as a conjunct \cite{uind}. An \emph{akshara} in an orthographic analysis can therefore contain several consonants and their associated signs. To count aksharas, specify the analysis appropriate to the writing system. A Unicode cluster rule supplies a reproducible computational comparison.
+
+For the Sanskrit probe the scalar sequence is
+\[
+ \underbrace{\texttt{0938 0902}}_{1}\quad
+ \underbrace{\texttt{0938 094D 0915 0943}}_{2}\quad
+ \underbrace{\texttt{0924}}_{3}\quad
+ \underbrace{\texttt{092E 094D}}_{4}.
+\]
+In the second group the virama intervenes between two consonants. Rule GB9c of Annex 29 \cite{useg} uses the Indic conjunct break properties of a sequence containing a linker to suppress a break before the following consonant. A program that merely attaches each combining sign to the scalar on its left can break this group after the virama. The final group ends in a virama. A parser that always expects another consonant after it will run past the end.
+
+The table also gives five scalars and four clusters for the Kannada sample. Store exact boundary indices together with the versions of the Unicode tables and segmenter so a library upgrade cannot masquerade as a vocabulary fertility shift.
+
+The two nukta rows render identically: \texttt{U+0958} versus \texttt{0915 093C}. Because \texttt{U+0958} is excluded from canonical recomposition~\cite{unorm}, NFC expands the three-byte single-scalar input into two three-byte scalars, causing Q to emit $(64704,5502,120)$ for both with an internal scalar cut at decoded byte offset five, two bytes beyond the end of the original three-byte source. Whenever NFC alters byte length, store bidirectional span tables mapping original byte intervals ($[0,3)$ and $[3,4)$ when digit \texttt{7} follows \texttt{U+0958}) to normalised intervals ($[0,6)$ and $[6,7)$) so editorial annotations never land mid-character.
+
+\subsection{Constrained Multi-Scalar Grapheme Vocabularies (GPE-C)}
+
+Treating every distinct grapheme cluster in a web crawl as an atomic base symbol bloats the vocabulary with rare multi-mark conjuncts that appear once, whereas starting purely from Unicode scalars forces early BPE merges to rebuild basic consonant-matra syllables. Dwivedi et al.~\cite{igr} resolve this trade-off with constrained grapheme pair encoding (GPE-C): retain the $K$ most frequent \emph{multi-scalar} grapheme clusters intact above the atomic Unicode scalar inventory, decompose remaining clusters into scalars, and then learn $M$ BPE merges.
+
+\lstinputlisting[language=Python,firstline=5,lastline=31,caption={Multi-Scalar Grapheme Quota Selection and Boundary Inspection}]{code/clusters.py}
+
+Notice the condition \texttt{if len(g) > 1} in \texttt{fit(words, k)}: single-scalar clusters (\texttt{len(g) == 1}) are already preserved identically by the fallback \texttt{list(g)} and require no extra row above the atomic scalar alphabet. Across clusters of scalar lengths $l_1,\ldots,l_g$ and retained multi-scalar set $S$, pre-merge sequence length equals
+\[
+ T(S)=g+\sum_{i=1}^g(l_i-1)\mathbf 1_{\{c_i\notin S\}},
+\]
+so retaining multi-scalar cluster type $c$ of corpus count $f_c$ saves $f_c(l_c-1)$ pre-merge tokens per added vocabulary row.
+
+Running \texttt{python3 code/clusters.py} on the thirteen South Asian rows in the probe table finds 39 total cluster tokens (25 of them multi-scalar) spanning 69 scalars: retaining $K=4,8,16,32$ multi-scalar types reduces in-sample piece count from $69$ down to $65,58,49,39$ (eliminating all $30$ intra-cluster cuts once all 25 multi-scalar types fit at $K=32$), whereas leave-one-row-out cross-validation remains stuck at $69$ pieces and $30$ cuts even at $K=64$ because each single-word probe uses a distinct script. In the second Devanagari inflection trial (training on three copies of \emph{kitab}, two of \emph{kitaben} and two of \emph{likhna}, then scoring held-out \emph{kitabon}, \emph{likhavat} and \emph{likhit}), all five multi-scalar training clusters are retained by $K=8$, lowering held-out lengths from $(7,6,5)$ at $K=0$ to $(5,5,4)$ while leaving two cuts inside the unseen oblique plural ending \emph{-on}.
+
+\subsection{Downstream Named-Entity Span Alignment Across Indic Languages}
+
+Dwivedi et al.~\cite[Table~3]{igr} trained four-layer width-512 models across eleven Indian languages on Naamapadam named-entity recognition:
+
+\begin{center}
+\begin{tabular}{lrrrr}\toprule
+Tokeniser & Hindi & Kannada & Odia & Macro F1\\\midrule
+Grapheme clusters & 61.76 & 64.90 & 14.81 & 55.82\\
+GPE & 60.39 & 62.42 & 15.57 & 54.68\\
+GPE-C & 66.04 & 64.66 & 18.14 & 58.82\\
+XLM-R & 65.94 & 66.17 & 17.42 & 57.09\\\bottomrule
+\end{tabular}
+\end{center}
+
+GPE-C leads the eleven-language macro average by $1.73$ F1 points over XLM-R while trailing on Kannada by $1.51$ points, and every tokeniser scores poorly on Odia; before adding Odia vocabulary rows, audit the representable-span upper bound $2r/(1+r)$ from Chapter~\ref{tok:east} and check NFC byte-offset projection on the Odia annotations.
+
+\section{Reversible Script Sharing and Morphological Analysis}\label{tok:sharing}
+
+When a Gujarati clause contains cognates sharing consonant structure with Hindi, IndicBART~\cite{ibart} and Indic Shift~\cite{ishift} map corresponding Brahmic consonants onto a unified code space before fitting BPE, emitting explicit script-state markers so decoding remains lossless even when bilingual forms alternate scripts every second word.
+
+\subsection{An Exhaustively Verified Script-State Transducer}
+
+Program \texttt{code/shift.py} demonstrates a minimal lossless state machine over three aligned consonant columns (\emph{ka}, \emph{ma}, \emph{la} in Devanagari row~0 and Gujarati row~1, mapped to IDs $258,259,260$) controlled by state-switch tokens $256$ and $257$, while passing all other Unicode scalars through raw UTF-8 byte IDs $0\ldots 255$ so private-use code points never collide with control symbols:
+
+\lstinputlisting[language=Python,firstline=10,lastline=34,caption={Lossless Stateful Transducer Across Aligned Brahmic Consonant Rows}]{code/shift.py}
+
+For the proof of inversion, suppose both programs start with the same row and have processed the same prefix. An unlisted scalar emits its own bytes without changing either row. A listed letter either uses the current row or first emits the instruction selecting its row. The column then determines the original letter uniquely, since the entries of that row are distinct. The two states agree after this letter, so induction proves the claim for every finite input.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Latex,font=\small\sffamily]
+\node[draw=teal,fill=teal!6,minimum width=3cm,minimum height=11mm,rounded corners] (d) at (0,0){Devanagari};
+\node[draw=ink,fill=ink!6,minimum width=3cm,minimum height=11mm,rounded corners] (g) at (6,0){Gujarati};
+\draw[->] (d) to[bend left=25] node[above]{257} (g);
+\draw[->] (g) to[bend left=25] node[below]{256} (d);
+\draw[->] (d) edge[loop above] node{258, 259, 260} (d);
+\draw[->] (g) edge[loop above] node{258, 259, 260} (g);
+\node at (3,-1.92){Byte identifiers preserve the current row.};
+\end{tikzpicture}
+\caption{The same column instruction prints a different character in each state. Only changes of state require a marker in an encoded stream.}
+\end{figure}
+
+I enumerated every string of length zero through four over eleven scalars, including a combining mark, a private-use character and an Egyptian sign. There are $1+11+11^2+11^3+11^4=16105$ such strings. The test checks inversion and every split at a scalar boundary while carrying the state. For a split in the middle of a UTF-8 scalar the reader must also retain incomplete bytes.
+
+Now encode the Gujarati row twice from initial state zero: the first occurrence emits $(257,258,259,260)$ and the second $(258,259,260)$. Slicing a random-access shard mid-document at the second chunk and resetting state to zero decodes valid UTF-8 bytes in the \emph{wrong script} (Devanagari). Any stateful tokeniser requires either storing the active script state inside shard chunk headers or prepending an explicit script-reset token at the start of every packed training window.
+
+\subsection{Switch Overhead, Parallel Fertility Ratios and Romanised Text}
+
+Writing $T$ for unshared token count, $S$ for content tokens saved by script unification and $R$ for emitted switch markers, net sequence length is $T-S+R$: code-mixed forms alternating scripts every word can spend nearly all of $S$ on $R$. On IN22-Gen, Indic Shift at $131\text{K}$ entries matches a $262\text{K}$ plain BPE control ($1.913$ versus $1.910$ tokens per whitespace word across 22 languages~\cite{ishift}) while exposing $3.95\%$ more raw text ($142.2$ versus $136.8$~GB) inside a fixed 20-billion-token 1B run; Rana et al.~\cite{imut} report $39.5\%$ lower fertility than Llama~4 across 22 Indian languages in MUTANT when combining balanced data with multi-word merges.
+
+When comparing token totals $T_\ell$ across parallel translations of English text $e$, decompose the token ratio into word fertility $F_\ell=T_\ell/W_\ell$ times word-count expansion $W_\ell/W_e$:
+\[
+ \frac{T_\ell}{T_e}=\frac{F_\ell}{F_e}\frac{W_\ell}{W_e}.
+\]
+Under \texttt{cl100k\_base}, Srivastava~\cite{tax} measures word-fertility ratios to English of $4.08$ for Hindi and $13.04$ for Malayalam on FLORES-200, while Kumar~\cite{sansk}, Kumaresan et al.~\cite{bhar} and Murugan~\cite{tamilx} show how morphological inflection and sandhi alter both factors across classical and technical registers. Finally, evaluate native-script and informal romanised messaging separately~\cite{adap,ihind}: in the 2.83-trillion-token synthetic Indic corpus of Khattar et al.~\cite{inem}, crossing domain (formal expository versus conversational) with orthography (native Brahmic versus Latin transliteration) prevents translation style from masquerading as a tokeniser effect.

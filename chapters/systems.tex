@@ -1,0 +1,535 @@
+\chapter{Optimisers, Learning-Rate Schedules and Training Stability}\label{systems}
+
+Suppose you have a decoder that trains comfortably on one accelerator, a second version eight times as wide, and enough machines to step the wider model at the same wall-clock rate. You propose to copy the learning rate from the narrow run. Before launching the job, calculate how much one update changes the pre-activation of a single hidden unit.
+
+Let $x\in\mathbb R^d$ be the row of numbers reaching that unit, so its output before the nonlinearity is $w^\top x$. Hold the input $x$ fixed, replace $w$ by $w+\Delta w$, and subtract the previous output to obtain $\sum_{i=1}^d x_i\Delta w_i$. Whether positive and negative terms in this sum cancel depends on how $\Delta w$ relates to $x$.
+
+Draw the coordinate increments $\Delta w_i$ independently of one another and of $x$, each with mean zero and standard deviation $\eta$. Squaring the sum yields $x_i^2(\Delta w_i)^2$ on the diagonal together with cross terms $x_i x_j\Delta w_i\Delta w_j$ for $i\ne j$ that vanish in expectation:
+\[
+ \mathbb E[(x^\top\Delta w)^2\mid x]=\eta^2\sum_{i=1}^d x_i^2.
+\]
+When the coordinates of $x$ have unit mean square, the root-mean-square output change is $\eta\sqrt d$, which would suggest dividing the learning rate by $\sqrt 8$ when width grows eightfold.
+
+Now compute the update from the same example $x$ by setting $\Delta w_i=-\eta\,\mathrm{sign}(x_i)$, matching the sign structure of an unclipped first Adam step. Every nonzero coordinate contributes $-\eta|x_i|$ with the same sign, eliminating cancellation altogether. When the coordinates share a finite positive mean absolute value $\mathbb E|x_1|$, the expected shift is $-\eta d\,\mathbb E|x_1|$, so keeping the feature change $O(1)$ across widths requires dividing the learning rate by $8$ rather than $\sqrt 8$.
+
+Because the scaling law between $\eta/\sqrt d$ and $\eta/d$ turns entirely on the alignment between the parameter step and the incoming activation, you can measure where a layer sits between the two regimes by recording the activation shift on the batch that supplied the gradient alongside the shift on an independent held-out batch.
+
+\section{Scales at Initialisation}
+
+Draw independent centred entries of $w$ with variance $1/d$, independent of $x$. Even when the coordinates of $x$ are correlated, the off-diagonal expectations $\mathbb E[w_i w_j]$ vanish and
+\[
+ \mathbb E_w[(w^\top x)^2\mid x]
+ =\sum_{i,j}x_i x_j\mathbb E[w_iw_j]
+ =\frac{1}{d}\sum_{i=1}^d x_i^2 .
+\]
+Variance $1/d$ therefore preserves the second moment of a normalised vector across a fresh linear projection. Inside a SwiGLU feedforward block, however, the input to the down-projection is an elementwise product $\operatorname{SiLU}(xU)\odot (xW)$ whose second moment differs from unity; measure that empirical second moment before assigning the same $1/f$ variance to the contracting matrix.
+
+Consider next a pre-normalised residual stack $h_{j+1}=h_j+a_j f_j(h_j)$ of $L$ transformer blocks ($2L$ attention and feedforward branches), where $f_j$ encompasses RMSNorm and the entire branch up to its final linear projection. Writing $q_j=\mathbb E\|h_j\|_2^2/d$, we have
+\[
+ q_{j+1}=q_j+\frac{2a_j}{d}\mathbb E[h_j^\top f_j(h_j)]
+                  +\frac{a_j^2}{d}\mathbb E\|f_j(h_j)\|_2^2 .
+\]
+At initialisation a fresh, centred, independent final projection makes the cross term zero in expectation. If each of the $2L$ branches has unit coordinate second moment, choosing $a_j=1/\sqrt{2L}$ increases $q_0$ by exactly one unit across the full depth of the network. You can implement that factor either by multiplying the branch output explicitly by $1/\sqrt{2L}$ or by scaling the initial standard deviation of each branch's output projection by $1/\sqrt{2L}$ (as in GPT-2 and Megatron-LM~\cite{gpttwo,meglm}). As verified in Section~\ref{rd:depth}, the two choices define different optimisation trajectories after step zero because an explicit multiplier $a_j$ continues to rescale forward activations and backward parameter gradients at every subsequent step.
+
+Before committing compute to a width-transfer sweep, run a fixed set of documents through untrained networks at three widths (say $d\in\{512, 1024, 2048\}$) and record the per-layer coordinate RMS of the residual stream, the branch outputs immediately prior to residual addition, and the pre-softmax attention logits. Repeat the measurement after one optimiser step on the training batch and on a disjoint evaluation batch. Drift that appears at step zero points to a fan-in, residual-scaling, or weight-tying mismatch; drift that appears only after the first update diagnoses the update-alignment term from the opening calculation.
+
+Maximal Update Parameterisation ($\mu$P) specifies initialisation variances, parameter multipliers and per-layer learning-rate exponents jointly so that feature learning remains $O(1)$ in coordinate RMS as width grows~\cite{smup}. Applying $\mu$P to a modern decoder requires tracking which axes scale with width: increasing the number of query heads $h$ at fixed head dimension $d_h$ leaves the attention score inner product of length $d_h$ unchanged, whereas widening $d_h$ changes the $1/\sqrt{d_h}$ vs.\ $1/d_h$ alignment scaling of $q^\top k$. Similarly, the vocabulary size $|V|$ remains fixed while $d$ grows, so a tied embedding and readout matrix serves both as a constant-scale lookup at the input and as an inner-product contraction of width $d$ at the output logits, requiring an explicit $1/d$ readout multiplier (or untied $\mu$P head scaling) to keep initial logits $O(1)$ and output updates stable across widths.
+
+\section{Adaptive Optimiser State and Weight Decay}
+
+In the seating calculation of Chapter~\ref{first}, a gradient of $-1/2$ at unit learning rate shifted the scalar parameter by $+1/2$ on the exact population distribution. Under stochastic mini-batch sampling, an isolated sign reversal on the next batch may reflect sampling noise rather than overshooting, motivating exponential moving averages of past first and second gradient moments.
+
+Let $g_t$ denote the mini-batch gradient at step $t$ after global norm clipping. Starting from $m_0=0$ and $v_0=0$, Adam~\cite{sadam} with decoupled weight decay (AdamW~\cite{sadamw}) updates each weight parameter $w_t$ coordinatewise via
+\begin{align*}
+ m_t&=\beta_1m_{t-1}+(1-\beta_1)g_t,\\
+ v_t&=\beta_2v_{t-1}+(1-\beta_2)g_t^2,\\
+ u_t&=\frac{m_t/(1-\beta_1^t)}
+                 {\sqrt{v_t/(1-\beta_2^t)}+\epsilon},\\
+ w_t&=(1-\eta_t\lambda)w_{t-1}-\eta_tu_t .
+\end{align*}
+Unrolling the recursion for a constant gradient $g_s=g$ yields the finite geometric sum $m_t=(1-\beta_1)\sum_{s=1}^t \beta_1^{t-s} g = (1-\beta_1^t)g$ and similarly $v_t=(1-\beta_2^t)g^2$, which is why dividing by $1-\beta_1^t$ and $1-\beta_2^t$ removes the zero-initialisation bias. At $t=1$, however, those exact cancellations reduce $u_1$ to $g_1/(|g_1|+\epsilon) \approx \mathrm{sign}(g_1)$ whenever $|g_1|\gg\epsilon$: a coordinate whose gradient is $10^{-6}$ takes a step of the same magnitude $\eta_1$ as a coordinate whose gradient is $10^{-1}$, making linear learning-rate warmup essential while $v_t$ accumulates scale statistics across coordinates.
+
+Adding an $L_2$ penalty $\frac{\lambda}{2}\|w\|_2^2$ directly to the loss would replace $g_t$ by $g_t+\lambda w_{t-1}$ inside both $m_t$ and $v_t$, causing coordinates with large gradient variance $v_t$ to experience weaker weight shrinkage than coordinates with small gradient variance. Decoupling the weight decay term $(1-\eta_t\lambda)w_{t-1}$ makes the multiplicative decay factor independent of $v_t$: in the absence of gradient updates ($u_t=0$),
+\[
+ \frac{w_T}{w_0}=\prod_{t=1}^T(1-\eta_t\lambda)
+ \simeq\exp\left(-\lambda\sum_{t=1}^T\eta_t\right)
+\]
+whenever $\eta_t\lambda\ll 1$. At $\lambda=0.1$ and constant learning rate $\eta=3\times 10^{-4}$, $10{,}000$ updates shrink weights by $\exp(-0.3)\approx 0.741$. Doubling the global batch size at a fixed token budget halves the step count to $5{,}000$; if you leave $\eta$ and $\lambda$ unchanged, the cumulative shrinkage weakens to $\exp(-0.15)\approx 0.861$, silently altering the effective regularisation strength alongside the gradient noise level.
+
+Optimiser memory horizons should likewise be measured in tokens rather than step indices. A squared gradient entering $v_t$ decays to half its initial weight after $\tau_{1/2} = \log(1/2)/\log\beta_2$ updates. At $\beta_2=0.95$ and a global batch of $4\text{M}$ tokens, $\tau_{1/2}\approx 13.5$ steps, or $54\text{M}$ tokens. When you double the batch size to $8\text{M}$ tokens per step, preserving the $54\text{M}$-token second-moment half-life requires replacing $\beta_2$ by $\beta_2^2 = 0.9025$ (more generally, $\beta' = \beta^{B'/B}$), though squaring a lower-variance batch mean $g_t^2$ still alters the stationary expectation of $v_t$ whenever mini-batch noise dominates $\|g\|_2^2$.
+
+\section{Matrix-Preconditioned Updates}
+
+Treating a two-dimensional hidden weight matrix $W\in\mathbb R^{m\times n}$ as a flat vector of $mn$ independent coordinates discards its operator geometry. As derived in Chapter~\ref{foundations}, if the momentum matrix $M\in\mathbb R^{m\times n}$ has reduced singular value decomposition $M=U\Sigma V^\top$ over its $r$ positive singular values, then for every perturbation $D$ satisfying $\|D\|_{\mathrm{op}}\le 1$,
+\[
+ \langle M,D\rangle_F=\sum_{i=1}^r \sigma_i u_i^\top Dv_i
+       \leq\sum_{i=1}^r\sigma_i = \|M\|_* ,
+\]
+with equality at the orthogonal polar factor $D=UV^\top$. Stepping along $-UV^\top$ therefore performs steepest descent with respect to the spectral (operator) norm $\|\cdot\|_{\mathrm{op}}$, equalising update strength across every active singular direction of $M$ so that rare grammatical or reasoning directions with small $\sigma_i$ are not drowned out by the dominant principal component $\sigma_1$.
+
+Computing an exact SVD at every training step is prohibitive on Tensor Cores, so Muon approximates $UV^\top$ via polynomial Newton-Schulz matrix iterations implemented purely in BF16 matrix multiplications. The simplest cubic map $X_{j+1}=\tfrac12 X_j(3I-X_j^\top X_j)$ sends each singular value $s\in(0,1]$ of $X_0 = M/\|M\|_F$ to $s(3-s^2)/2$, expanding tiny singular values by only $1.5\times$ per step, whereas the tuned non-monotonic quintic polynomial $X_{j+1} = aX_j + bX_j(X_j^\top X_j) + cX_j(X_j^\top X_j)^2$ with $(a,b,c)=(3.4445,-4.7750,2.0315)$ analysed in Chapter~\ref{foundations} (and verified numerically against exact SVD in \texttt{code/frontier\_checks.py}) lifts singular values as small as $10^{-2}$ into $[0.7,1.3]$ in five iterations.
+
+Because an $m\times n$ polar factor of rank $r$ has Frobenius norm $\sqrt{r}$ and coordinate RMS $\sqrt{r/(mn)}$ (equal to $1/64$ for a full-rank $4096\times 4096$ projection), Liu et al.~\cite{smuon} rescale the orthogonalised step by $0.2\sqrt{\max(m,n)}$ so that its entrywise RMS matches standard AdamW learning-rate and weight-decay conventions, while retaining AdamW on the token embeddings, readout head and one-dimensional RMSNorm gains. Notice the distributed systems implication under tensor parallelism or FSDP2: orthogonalising each rank's row shard $M_i$ independently replaces the global Gram matrix $M^\top M = \sum_i M_i^\top M_i$ by $M_i^\top M_i$, changing the mathematical update rule unless partial Gram matrices (or full momentum tensors) are reduced across shards prior to the five Newton-Schulz steps.
+
+Khona et al.~\cite{ssoap} compare RMS-matched Muon against AdamW and SOAP, which maintains Kronecker-factored left and right preconditioners $L_t, R_t$ and runs Adam in their eigenbasis, across large-batch language model pretraining up to $100\text{M}$ tokens per step. Both matrix-preconditioned optimisers sustain token efficiency at batch sizes where scalar AdamW degrades, provided wall-clock overhead stays bounded: an optimiser that reaches the target validation loss in $10\%$ fewer steps can spend at most $1/0.9 - 1 \approx 11.1\%$ extra wall-clock time per step (including any all-gather of sharded momentum matrices) before its dollar-and-hour advantage vanishes. Tracking relative weight norms matters as well: projecting an update $D$ orthogonally onto the tangent plane of the Frobenius sphere via $D_\perp = D - W\langle W,D\rangle_F/\|W\|_F^2$ still expands $\|W - \eta D_\perp\|_F^2 = \|W\|_F^2 + \eta^2\|D_\perp\|_F^2$ at second order in $\eta$, motivating explicit norm control such as MuonGS~\cite{smuongs} or matched decoupled weight decay.
+
+\section{Hyperparameter Scaling Laws, Batch Warmup and WSD Schedules}
+
+For $B$ independent sequences with population gradient $g$ and per-sequence gradient covariance $\Sigma$, the mini-batch gradient $\bar g_B$ satisfies $\mathbb E\|\bar g_B - g\|_2^2 = \operatorname{tr}(\Sigma)/B$. Equating squared noise magnitude to squared signal magnitude $\|g\|_2^2$ defines the simple gradient noise scale $B_{\mathrm{simple}} = \operatorname{tr}(\Sigma)/\|g\|_2^2$ of McCandlish et al.~\cite{snoise} (generalised to preconditioned Hessian curvature in Chapter~\ref{rd:batch}). You can estimate numerator and denominator online without materialising per-sample gradients by drawing two independent mini-batch means $a,b$ of size $B$ at the same checkpoint, observing that
+\[
+ \mathbb E[a^\top b] = \|g\|_2^2,
+ \qquad
+ \tfrac12\mathbb E\|a-b\|_2^2 = \frac{\operatorname{tr}(\Sigma)}{B},
+\]
+and averaging numerator and denominator across draws before dividing. When sequences are sliced from long books or multi-minute videos, draw independent groups at the document or video level so intra-document gradient correlations are not miscounted as independent samples.
+
+\subsection{Optimal Learning-Rate and Batch-Size Scaling Laws}
+
+Across compute budgets $C\approx 6ND$, empirical sweeps on dense and sparse language models show that both the optimal peak learning rate $\eta^*(C)$ and the optimal global token batch size $B^*(C)$ obey smooth power laws in total training compute (or target validation loss)~\cite{dsllm,smolplay}:
+\[
+ B^*(C) \propto C^{\alpha_B},
+ \qquad
+ \eta^*(C) \propto C^{-\alpha_\eta},
+\]
+where Bi et al.~\cite{dsllm} fit $B^*(C) \approx 0.2920\, C^{0.3271}$ (measured in tokens and non-embedding FLOPs) and $\eta^*(C) \approx 0.3118\, C^{-0.1250}$ across DeepSeek dense runs from $7\text{B}$ to $67\text{B}$ parameters. Two physical mechanisms govern the joint choice of $(B, \eta)$ when scaling from an ablation batch $B_0$ to $k B_0$:
+\begin{itemize}
+\item \textbf{Small-Batch vs.\ Noise-Dominated LR Scaling.} When $B_0 \ll B_{\mathrm{crit}}$, doubling the batch size nearly halves gradient variance without saturating curvature; under SGD (where per-step update variance scales as $\eta^2/B$), linear scaling $\eta \mapsto k\eta$ preserves cumulative progress per token, whereas under sign-like adaptive methods such as AdamW and Muon (whose expected directional alignment with $g$ scales with signal-to-noise ratio), square-root scaling $\eta \mapsto \sqrt{k}\,\eta$ better approximates invariant step statistics until $\eta$ approaches the local Hessian stability ceiling $2/\lambda_{\max}$~\cite{rdcrit,smolplay}. Once $B \gtrsim B_{\mathrm{crit}}$, raising $\eta$ further induces oscillations or spikes without recovering token efficiency.
+\item \textbf{Dynamic Batch-Size Warmup.} At step zero on random weights, every batch agrees on unigram token frequencies and basic formatting, so $\|g\|_2^2$ is huge and $B_{\mathrm{crit}} = \operatorname{tr}(\Sigma)/\|g\|_2^2$ is small, often a few hundred thousand tokens. Stepping immediately at a frontier target batch of $60\text{M}$ tokens wastes tens of billions of early tokens taking a handful of redundant updates. As the loss drops and easy regularities are absorbed, $\|g\|_2^2$ shrinks faster than $\operatorname{tr}(\Sigma)$, causing $B_{\mathrm{crit}}$ to grow by more than an order of magnitude~\cite{snoise,rdcrit}. Frontier runs therefore ramp the global batch size dynamically during the first portion of training while holding the peak learning rate (or adjusting $\beta_2$) in step: DeepSeek-V3~\cite{ds} steps its global batch from $3{,}072$ sequences of length $4{,}096$ ($12.58\text{M}$ tokens) to $15{,}360$ sequences ($62.91\text{M}$ tokens) over the first $469\text{B}$ tokens, and ultra-large linear-attention MoE runs ramp global batches further toward $128\text{M}$ tokens once cluster-wide pipeline and expert buffers require large token counts per step to amortise communication.
+\end{itemize}
+
+\subsection{Cosine Decay Versus Warmup-Stable-Decay Schedules}
+
+Always index learning-rate schedules by consumed training tokens rather than optimiser step index whenever comparing runs with different batch sizes or batch warmup ramps. After a linear warmup to $\eta_{\max}$, a traditional cosine schedule over fraction $p\in[0,1]$ of the remaining token horizon $D$ sets
+\[
+ \eta_{\mathrm{cos}}(p)=\eta_{\min}+\tfrac12(\eta_{\max}-\eta_{\min})
+                                (1+\cos\pi p).
+\]
+Because $p = D_{\mathrm{seen}}/D$ depends explicitly on the endpoint $D$, cosine decay couples every intermediate checkpoint to a single pre-declared budget: deciding at $8\text{T}$ tokens to extend training to $12\text{T}$ tokens forces an awkward re-warming restart, and intermediate checkpoints along a $15\text{T}$-token cosine curve sit at high learning rates that underperform fully cooled models of equal compute.
+
+Warmup-Stable-Decay (WSD, also termed trapezoidal or multi-step scheduling~\cite{sminicpm,dsllm,smolplay}) decouples the bulk of pretraining from the target horizon by holding $\eta(t)=\eta_{\max}$ constant after warmup for $80\text{ to }90\%$ of the token budget, then branching off a rapid cooldown phase, linear, cosine, or inverse-square-root $\eta_{\mathrm{decay}}(q) = \eta_{\max}(1 - \sqrt{q}) + \eta_{\min}\sqrt{q}$ for $q\in[0,1]$ over the final $10\text{ to }20\%$ of tokens, whenever a release or scaling-law measurement is needed.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=0.98cm,y=1cm]
+\draw[->] (0,0) -- (9.6,0) node[right] {$D$};
+\draw[->] (0,0) -- (0,2.9) node[above] {$\eta$};
+\draw[very thick,teal] (0,0) -- (1,2.3) -- (7,2.3) -- (9,.25);
+\draw[very thick,ochre,dashed] (3,2.3) -- (5,.25);
+\foreach \x in {3,7} {\fill (\x,2.3) circle (2pt);
+\draw[dotted] (\x,0) -- (\x,2.3);}
+\foreach \x in {3,5,7,9} {\node[below] at (\x,0) {\x};}
+\node[above] at (4.1,2.32) {shared constant-rate prefix};
+\node[right] at (4.7,1.05) {early cooldown branch};
+\end{tikzpicture}
+\caption{Warmup-Stable-Decay endpoints in trillions of tokens. An early branch cools down from $3\text{T}$ to $5\text{T}$ tokens while the main trunk continues at $\eta_{\max}$ to $7\text{T}$ before cooling to $9\text{T}$, yielding two fully annealed checkpoints for $11\text{T}$ rather than $14\text{T}$ total token-equivalents.}
+\end{figure}
+
+During cooldown the parameter trajectory settles rapidly into a local basin, producing a steep $0.05\text{ to }0.15$ nat drop in validation loss that tracks the final loss of a matched-horizon cosine run~\cite{smolplay}. Because frontier teams routinely switch to a higher-quality annealing mixture during this cooldown window (Chapter~\ref{d:mix}), cleanly attributing the gain requires a $2\times 2$ factorial fork from the same pre-decay checkpoint: cross constant vs.\ decaying learning rate with Stage-1 vs.\ annealing data mixture over equal additional tokens. If the Stage-1 mixture yields validation losses of $2.50$ (constant $\eta$) and $2.42$ (decayed $\eta$), while the annealing mixture yields $2.46$ and $2.35$, the schedule main effect is $-0.08$, the mixture main effect at constant rate is $-0.04$, and the synergistic interaction is
+\[
+ (2.35-2.42)-(2.46-2.50)=-0.03\text{ nats per token}.
+\]
+Save the full uncooled trunk state (weights, moments and shard cursors) immediately before the fork, because continuing long-horizon pretraining from an already annealed $\eta_{\min}$ checkpoint requires re-warming the learning rate and triggers a transient spike in loss and weight turnover.
+
+\input{chapters/dynamics}
+
+\chapter{Numerical Formats, Accelerator Architecture and Kernel Memory}\label{sys:precision}
+
+Take a scalar weight equal to $1$ and subtract $10^{-4}$ from it ten thousand times. In exact arithmetic the final weight is $0$. In bfloat16 (BF16) with round-to-nearest-even after every subtraction, the final weight is still $1$: the adjacent representable BF16 value below $1$ is $1-2^{-8} = 1 - 0.00390625$, so subtracting $10^{-4}$ falls well short of the $2^{-9}$ rounding midpoint and is discarded on every single step. Retaining an FP32 master copy of the weights (or applying Kahan/stochastic rounding) while casting a working BF16 or FP8 copy for matrix multiplications allows small parameter updates to accumulate faithfully across thousands of steps~\cite{smixed}.
+
+\section{Floating-Point Storage, Products and Accumulators}
+
+Keep a ledger in whole pounds: if you credit twenty pence and round to the nearest pound after every entry, the balance never moves all day, whereas accumulating entries in pence and rounding once at the end adds a full pound every five entries. Floating-point arithmetic adds one geometric twist: the spacing between representable values scales proportionally with the magnitude of the number itself. Writing a positive normalised binary floating-point value with $p$ explicit mantissa (fraction) bits as $(1 + m\cdot 2^{-p})\,2^e$ for integer $0\le m < 2^p$, adjacent numbers inside the binade $[2^e, 2^{e+1})$ differ by one unit in the last place, $\mathrm{ulp}(2^e) = 2^{e-p}$. The exponent width sets the dynamic range of $e$ before underflow or overflow, while $p$ sets relative precision inside each binade (Table~\ref{sys:formats}).
+
+\begin{table}[htbp]
+\centering
+\caption{Bit Allocation and Unit Spacing in Common Training Formats}\label{sys:formats}
+\begin{tabular}{lrrr}
+\toprule
+Format & Exponent bits & Mantissa bits $p$ & Spacing above $1$ ($2^{-p}$)\\
+\midrule
+FP32 & 8 & 23 & $2^{-23}\approx 1.19\times 10^{-7}$\\
+TF32 (Tensor Core input) & 8 & 10 & $2^{-10}\approx 9.77\times 10^{-4}$\\
+BF16 & 8 & 7 & $2^{-7}\approx 7.81\times 10^{-3}$\\
+FP16 & 5 & 10 & $2^{-10}\approx 9.77\times 10^{-4}$\\
+FP8 E4M3 & 4 & 3 & $2^{-3}=0.125$\\
+FP8 E5M2 & 5 & 2 & $2^{-2}=0.250$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every format also carries one sign bit, and FP8 formats differ across specifications in how they encode \texttt{NaN} and infinities (for instance, E4M3 sacrifices infinities to extend its maximum finite value to $448$)~\cite{sfp8}. Tensor Cores multiply low-precision inputs ($\widehat A = A + E_A$, $\widehat B = B + E_B$) and accumulate partial dot products into FP32 registers, eliminating intermediate rounding drift up to the Tensor Core accumulation width while leaving input quantisation error $E_A B + A E_B + E_A E_B$ irreducible. For a linear layer $Y = XW$ with upstream gradient $G = \partial L/\partial Y$, validate all three GEMMs separately, forward output $XW$, activation gradient $GW^\top$, and weight gradient $X^\top G$, because $X^\top G$ reduces across the entire batch-by-sequence token dimension, where outliers or long accumulation chains fail checks that $XW$ passes. In DeepSeek-V3~\cite{ds}, fine-grained FP8 training pairs $1\times 128$ per-token activation sub-row scales with $128\times 128$ weight block scales and promotes Tensor Core WGMMA accumulators to CUDA-core FP32 registers every $128$ inner-dimension elements so limited internal FP8 Tensor Core accumulator mantissa bits never stall long reductions.
+
+\section{Block Quantisation and Stochastic Rounding}
+
+Given a contiguous block $x\in\mathbb R^K$ and a target format whose largest finite representable positive value is $F$, block quantisation sets $s = \max_i |x_i|/F$ (with $s=1$ for an all-zero block), stores the rounded codes $q_i = Q(x_i/s)$, and reconstructs $\hat x_i = s q_i$. A single outlier coordinate in a coarse per-tensor block inflates $s$ and flushes ordinary entries to zero; shrinking the block granularity $K$ isolates the outlier's scale to its local tile at a modest metadata cost (for example, a 4-bit payload with one 8-bit scale per $16$ elements occupies $4 + 8/16 = 4.5$ bits per parameter). Notice that $XW$ and $GW^\top$ read $W$ along transposed axes: under fine-grained 1D scaling, you either re-quantise $W^\top$ along its transposed tiles or adopt square $128\times 128$ weight blocks whose scale factor is orientation-invariant. Delayed scaling sets $s$ from an amax history buffer of recent steps to avoid an extra pass over the current activation tensor, at the risk of transient saturation whenever activation norms jump; always checkpoint the amax history buffer alongside optimiser moments so restarts are bit-exact.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.56cm,y=.53cm]
+\foreach \i/\v in {0/1,1/2,2/1,3/1,4/2,5/1,6/2,7/1,8/1,9/1,10/2,11/1,12/2,13/6,14/2,15/1}{
+\fill[teal!72] (\i,0) rectangle +(0.72,\v);}
+\draw[thick,ochre,dashed] (-.18,6.3) -- (15.95,6.3);
+\foreach \x/\y in {0/2,4/2,8/2,12/6}{
+\draw[thick] (\x-.1,\y+.18) -- (\x+3.83,\y+.18);}
+\draw[->] (-.4,0) -- (16.4,0) node[right] {$i$};
+\node[above] at (6,6.4) {single scale across sixteen entries};
+\node[above] at (5.8,2.5) {blockwise local maxima};
+\end{tikzpicture}
+\caption{Coordinate magnitudes along a row. Partitioning into blocks of four confines the outlier at index $13$ to the fourth block instead of coarsening the first twelve coordinates.}
+\end{figure}
+
+Deterministic round-to-nearest systematically biases small updates below half an $\mathrm{ulp}$ toward zero. Between adjacent representable endpoints $a < b$ containing $x\in[a,b]$, stochastic rounding returns $b$ with probability $(x-a)/(b-a)$ and $a$ otherwise, yielding an unbiased expectation $\mathbb E[Q_{\mathrm{sr}}(x)] = x$ with variance $(x-a)(b-x) \le (b-a)^2/4$ whenever $x$ does not saturate $F$. Note that independent stochastic rounding of two correlated operands does not make their inner product unbiased unless their rounding pseudo-random streams are independent. Agrusa et al.~\cite{snvfp} evaluate 4-bit \texttt{NVFP4} pretraining on $8\text{B}$ dense and $30\text{B}$-total ($3\text{B}$-active) MoE models up to $1\text{T}$ tokens, demonstrating that selective high-precision fallback on sensitive boundary layers and stochastic rounding on backward tensors are critical to closing the validation loss gap against BF16.
+
+\subsection{Low-Precision MoE Recipes and Zero-Gradient Diagnostics}\label{sys:moeprec}
+
+Applying FP8, MXFP8 or NVFP4 to fine-grained MoE layers requires four additional invariants beyond dense GEMM quantisation~\cite{megcoremoe,moehandbook}:
+\begin{enumerate}
+\item \textbf{FP32 Router and Boundary-Layer Isolation.} Execute the router linear projection, logit normalisation, quantile/bias addition, and top-$k$ index selection in FP32 while keeping embeddings, readout heads, norms and attention cores in BF16 or FP32 (Section~\ref{moe:scoring}). Under 4-bit \texttt{NVFP4} on $120\text{B}$/$12\text{B}$-active Nemotron~3~Super ($25\text{T}$ tokens~\cite{nemotron3s}), NVIDIA also keeps the final $15\%$ of backbone blocks, attention projections and MTP layers in BF16 (and Mamba output projections in \texttt{MXFP8} against 4-bit underflow).
+\item \textbf{Block-Scale Token Padding.} Grouped low-precision Tensor Core kernels require each expert's contiguous token slice $m_e$ to align to hardware scaling-tile multiples ($16$ rows for Hopper blockwise FP8 grouped GEMMs and $32$ rows for Blackwell \texttt{MXFP8} and \texttt{NVFP4} micro-scaled tiles~\cite{megcoremoe}). Pad each expert bucket with explicit zero rows (\texttt{--moe-router-padding-for-quantization}) so padded slots contribute zero to the weight-gradient reduction $X_e^\top G_e$.
+\item \textbf{Asymmetric Dispatch and Combine Precision.} Quantising hidden states to FP8 \emph{prior} to forward \texttt{all\_to\_all} dispatch (and activation gradients prior to expert down-projections) halves forward wire bytes and saves roughly $16\text{ GB}$ of backward activation storage per GPU on DeepSeek-V3~\cite{ds}, while keeping forward and backward \texttt{all\_to\_all} combine reductions in BF16 (or Blackwell \texttt{MXFP8} on \texttt{ncclep}~\cite{megcoremoe}) prevents eightfold E4M3 rounding accumulation across $k=8$ summed experts. Healthy blockwise FP8 MoE runs track matched BF16 validation loss within $0.25\%$ relative gap across $1\text{T}$ tokens while lifting end-to-end throughput by $10\%$ to $25\%$~\cite{ds,megcoremoe,moehandbook}. On Hopper clusters lacking native FP4 Tensor Cores, Zhang et al.~\cite{fp4hopper} store saved expert activations and forward \texttt{all\_to\_all} payloads in software-emulated 4-bit \texttt{MXFP4} and dequantise into hardware FP8 Tensor Cores, cutting peak activation memory by $14.8\%$ on a $671\text{B}$ MoE and accelerating step time by $12.5\%$ via reduced recomputation.
+\item \textbf{Exact-Zero Weight-Gradient Monitoring.} Under 4-bit expert training, pairing 2D weight block scales with Random Hadamard Transforms on weight-gradient inputs and stochastic backward rounding keeps updates unbiased. Track the exact-zero fraction of expert weight gradients after accumulation: in Nemotron~3~Super~\cite{nemotron3s}, exact-zero expert gradient entries crept to $7\%$ of parameters by the end of pretraining as low-norm channels shrank (reverting immediately to baseline when branched back to BF16~\cite{moehandbook}), providing a sensitive early monitor of 4-bit block-scale underflow.
+\end{enumerate}
+
+\section{Dynamic Loss Scaling and Numerical Regression}
+
+Because FP16 has only $5$ exponent bits (underflowing normal numbers below $2^{-14}\approx 6.1\times 10^{-5}$), FP16 training multiplies the scalar loss by a dynamic scale $S>0$ before backpropagation so small gradients shift upward into the representable exponent range, then divides reduced gradients by $S$ in FP32 prior to gradient norm clipping (clipping before unscaling would silently shrink the clip threshold from $c$ to $c/S$). BF16 shares FP32's 8-bit exponent range ($2^{-126}$ to $2^{127}$) and therefore eliminates dynamic loss scaling for standard training, though per-tensor or per-tile scaling reappears immediately in FP8 and FP4 recipes.
+
+\begin{lstlisting}[language={},caption={Synchronous Optimiser Step with Dynamic Loss Scaling}]
+accumulate gradients of S * normalized_loss
+finish all pending gradient reductions
+unscale gradients in wide precision
+bad = any_nonfinite(local_gradient_shards)
+if logical_or_across_job(bad):
+    discard gradients on every rank
+    reduce S and reset the growth counter
+    log the batch identifiers and the skip
+else:
+    q = sum_of_squares_over_unique_gradient_entries()
+    factor = min(1, c / sqrt(q)) if q > 0 else 1
+    update all optimizer shards with factor * gradient
+    advance the update counter
+    consider increasing S after enough finite steps
+\end{lstlisting}
+
+Track skipped batches by data source and sequence length whenever dynamic scaling or \texttt{NaN} guards are active: systematically dropping batches that contain long audio clips or high-density mathematical markup silently skews the effective training distribution even when the job runs to completion.
+
+\begin{lstlisting}[language=Python,caption={Scalar Check for Lost BF16 Updates}]
+# Python standard library. Positive normal inputs near 1.
+from struct import pack, unpack
+
+def bf16(x):
+    u, = unpack(">I", pack(">f", x))
+    # Round a positive FP32 value to nearest, ties to even.
+    u += 0x7fff + ((u >> 16) & 1)
+    return unpack(">f", pack(">I", u & 0xffff0000))[0]
+
+w = master = 1.0
+for _ in range(1000):
+    w = bf16(w - 1e-4)
+    master -= 1e-4
+assert w == 1.0
+assert bf16(master) == 0.8984375
+\end{lstlisting}
+
+When regression-testing a custom low-precision kernel, dump an actual activation tile $X$ and upstream gradient $G$ from a high-loss step of your training run rather than testing only on unit Gaussian matrices, which lack the heavy-tailed channel outliers that dominate real quantisation error. Compare three evaluations: (i) FP64/FP32 reference GEMM on the unquantised inputs, (ii) FP32 reference GEMM on the quantised-and-dequantised inputs, and (iii) the hardware kernel output. The gap between (i) and (ii) isolates mathematical format error; any gap between (ii) and (iii) exposes accumulator truncation or tile-schedule bugs inside the kernel.
+
+\section{Inside an Accelerator: SMs, Memory Hierarchy and CUDA Graphs}\label{sys:gpu}
+
+Every memory-saving and throughput optimisation in modern pretraining, from FlashAttention and fused SwiGLU/RMSNorm kernels to grouped MoE GEMMs and Torch compilation, is a direct consequence of the gap between arithmetic compute speed and off-chip memory bandwidth inside a GPU~\cite{smolplay}. Understanding that physical hierarchy turns kernel selection from folklore into back-of-the-envelope arithmetic.
+
+\subsection{Streaming Multiprocessors, Warps and Tensor Cores}
+
+An NVIDIA H100 SXM5 accelerator consists of $132$ Streaming Multiprocessors (SMs); an AMD Instinct MI300X comprises $304$ Compute Units (CUs), and an NVIDIA Blackwell B200 scales dual-die SMs further with fifth-generation Tensor Cores~\cite{engH,engMi}. Inside each NVIDIA SM, threads execute in lockstep groups of $32$ called \emph{warps} (and $64$-thread wavefronts on AMD CDNA3). Each SM contains two distinct execution engines:
+\begin{itemize}
+\item \textbf{SIMT Scalar Cores (CUDA Cores).} Standard FP32, INT32 and transcendental Special Function Units (\texttt{exp}, \texttt{rsqrt}, \texttt{sin}, \texttt{cos}) execute elementwise operations, RMSNorm, RoPE rotations, SiLU gates, softmax rescaling and AdamW moment updates, at roughly $67\text{ TFLOP/s}$ peak FP32 across an H100 SXM.
+\item \textbf{Tensor Cores (Matrix Engines).} Four Tensor Cores per H100 SM execute dense matrix-multiply-accumulate instructions across entire warps or 4-warp \emph{warpgroups} ($128$ threads via \texttt{wgmma.mma\_async} on Hopper \texttt{sm\_90}, and Tensor Memory \texttt{tcgen05.mma} on Blackwell \texttt{sm\_100}), delivering $989\text{ TFLOP/s}$ dense BF16/FP16 and $1{,}979\text{ TFLOP/s}$ dense FP8, nearly $15\times$ to $30\times$ the throughput of the scalar SIMT pipelines on the same silicon.
+\end{itemize}
+Notice the immediate architectural consequence: as Tensor Cores have accelerated roughly $3\times$ faster per hardware generation than scalar SFU and vector pipelines, operations that look negligible in asymptotic FLOP counts, such as computing row-wise softmax \texttt{exp} calls inside attention, become real execution bottlenecks on Hopper and Blackwell unless pipelined asynchronously alongside Tensor Core matrix instructions~\cite{sflashfour}.
+
+\subsection{The Four-Tier Memory Pyramid and Arithmetic Intensity}
+
+Data feeding those Tensor Cores traverses four physical storage tiers whose bandwidths span an order of magnitude:
+\begin{center}\footnotesize\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrr}
+\toprule
+Memory tier (H100 SXM5) & Capacity & Aggregate bandwidth & Scope\\
+\midrule
+Registers (\texttt{RMEM}) & $256\text{ KiB/SM}$ ($33\text{ MiB}$) & $>60\text{ TB/s}$ & Thread / warp\\
+L1 / Shared (\texttt{SMEM}) & Up to $228\text{ KiB/SM}$ ($30\text{ MiB}$) & $\sim 33\text{ TB/s}$ & Intra-SM tiles\\
+Chip-Wide L2 Cache & $50\text{ MiB}$ & $\sim 12\text{ TB/s}$ & Cross-SM cache\\
+Off-Die \texttt{HBM3} & $80\text{ GB}$ ($141\text{ GB}$ H200; $192\text{ GB}$ B200) & $3.35\text{ TB/s}$ ($8\text{ TB/s}$ B200) & Stacked DRAM\\
+\bottomrule
+\end{tabular}
+\end{center}
+Divide peak dense BF16 compute ($P = 989\text{ TFLOP/s}$) by off-chip HBM3 bandwidth ($H = 3.35\text{ TB/s}$) to obtain the hardware \emph{ridge point} (critical arithmetic intensity):
+\[
+ I_{\mathrm{crit}} = \frac{P}{H} = \frac{989 \times 10^{12}\text{ FLOP/s}}{3.35 \times 10^{12}\text{ byte/s}} \approx 295\text{ FLOP/byte}.
+\]
+Any kernel that performs fewer than $295$ floating-point operations per byte transferred to or from HBM3 cannot keep the Tensor Cores busy; it sits on the memory-bandwidth slope of the roofline curve regardless of how fast the arithmetic units are. Compare two common operations:
+\begin{enumerate}
+\item \textbf{Unfused Elementwise RMSNorm or Residual Addition.} Reading a BF16 tensor $X\in\mathbb R^{BT\times d}$ ($2BTd$ bytes), squaring, normalising and writing $Y$ back to HBM3 ($2BTd$ bytes) performs roughly $4\text{ FLOP}$ per element across $4\text{ bytes}$ of HBM traffic, an arithmetic intensity of $1\text{ FLOP/byte}$, using less than $0.4\%$ of peak compute. Fusing residual addition, RMSNorm and quantisation scale computation into a single kernel (via \texttt{torch.compile} or Triton) keeps intermediates inside registers/SMEM and cuts HBM round-trips by $3\times$ to $4\times$.
+\item \textbf{Dense vs.\ Ragged MoE Matrix Multiplication.} Multiplying $X\in\mathbb R^{m\times k}$ by $W\in\mathbb R^{k\times n}$ in BF16 executes $2mkn$ FLOPs while reading/writing $2(mk + kn + mn)$ HBM bytes, giving arithmetic intensity
+\[
+ I(m,k,n) = \frac{mkn}{mk + kn + mn} = \left(\frac{1}{n} + \frac{1}{k} + \frac{1}{m}\right)^{-1}.
+\]
+When $k=n=4096$ and $m=4096$ tokens, $I \approx 1365\text{ FLOP/byte} \gg 295$, placing the GEMM squarely in the compute-bound Tensor Core plateau (achieved via tiled SMEM staging and Hopper's Tensor Memory Accelerator, \texttt{TMA}). If fine-grained MoE routing dispatches only $m=32$ tokens to an expert of width $n=1536, k=4096$, however, $I(32,4096,1536) \approx 31\text{ FLOP/byte} \ll 295$: the expert GEMM becomes nearly $10\times$ HBM-bandwidth bound. Reaching compute saturation on fine-grained MoE layers therefore requires large global token batches or expert-parallel batching across data-parallel ranks so that per-expert token counts $m$ exceed $256\text{ to }512$.
+\end{enumerate}
+
+\subsection{Compute Capability Targets and CUDA Graph Capture}
+
+Two silent host-and-compiler failures routinely cut GPU utilisation by $30\text{ to }60\%$ without changing a single mathematical result:
+\begin{itemize}
+\item \textbf{Mismatched Compute Capability (\texttt{sm\_90a} vs.\ \texttt{sm\_80}/\texttt{sm\_75}).} Custom C++/CUDA wheels (FlashAttention, grouped GEMMs, fused rotary/cross-entropy kernels) compile architecture-specific SASS machine code keyed by \texttt{TORCH\_CUDA\_ARCH\_LIST} (such as \texttt{8.0} for A100, \texttt{9.0a} for H100 \texttt{wgmma}/\texttt{TMA} instructions, and \texttt{10.0a} for B200). Building an image on a login node without GPUs or inheriting an older wheel compiled only for \texttt{sm\_75}/\texttt{sm\_80} either triggers PTX JIT fallbacks without Hopper asynchronous warpgroup instructions or silently routes PyTorch's \texttt{scaled\_dot\_product\_attention} dispatcher to a generic math/memory-efficient fallback kernel at half the throughput. Always assert the active kernel symbol name in a 5-step Nsight Systems (\texttt{nsys}) or ROCprofiler (\texttt{rocprofv3}) trace before starting a multi-day run.
+\item \textbf{CPU Dispatch Overhead and Host-Device Synchronisation Stalls.} The CPU launches GPU kernels asynchronously onto a CUDA/HIP stream at roughly $3\text{ to }8\,\mu\text{s}$ per launch. When a fast microbatch executes a small layer in $2\,\mu\text{s}$ on the GPU, Python and C++ dispatch overhead leaves gaps of idle silicon between kernels. Worse still, any operation that reads a device scalar on the CPU, such as calling \texttt{tensor.item()}, \texttt{nonzero()}, Python \texttt{assert torch.isfinite(loss)} every microbatch, or copying MoE per-expert token counts to host RAM to launch separate per-expert GEMMs, forces a blocking \texttt{cudaStreamSynchronize()} that drains the entire asynchronous queue on every rank~\cite{crolmo,smolplay}. Eliminate host readbacks entirely (keep MoE token offsets on-device for a single grouped GEMM, accumulate loss checks on-device, and poll scalars only at logging steps), and capture static-shape repetitive layer sequences into \textbf{CUDA Graphs} (\texttt{torch.cuda.CUDAGraph} or \texttt{torch.compile(..., mode="reduce-overhead")}) so an entire block's dozens of kernels replay from a single driver launch with sub-microsecond inter-kernel gaps. Note that CUDA Graphs bind fixed virtual memory pointers and tensor shapes, requiring length bucketing or padded ragged metadata rather than dynamically resizing tensors each step.
+\end{itemize}
+
+\section{Activation Lifetimes, FlashAttention and Selective Recomputation}\label{sys:memory}
+
+Fitting static weights into HBM does not guarantee that step one will complete without an out-of-memory fault: lazy AdamW moment allocation on the first \texttt{opt.step()}, temporary FP32 logit casts, and overlapping communication buffers determine the true high-water mark.
+
+\subsection{Persistent State and Peak Live Allocations}
+
+Under mixed-precision AdamW with BF16 working weights ($2$ bytes), BF16 gradients ($2$ bytes), FP32 master weights ($4$ bytes), and FP32 first and second moments ($4+4=8$ bytes), static persistent storage requires $16N$ bytes for $N$ trainable parameters ($4.8\text{ GB}$ at $300\text{M}$, $112\text{ GB}$ at $7\text{B}$; accumulating gradients in FP32 adds another $2N$ bytes). If $P(t)$ denotes resident persistent bytes at time $t$ and temporary buffers of sizes $b_i$ occupy live intervals $[s_i, e_i)$, the theoretical live peak is
+\[
+ M_*=\max_t\left(P(t)+\sum_i b_i\,{\bf1}\{s_i\le t<e_i\}\right),
+\]
+to which caching allocators add fragmentation reserve and separate NCCL/RCCL ring buffers (allocated directly via \texttt{cudaMalloc} outside PyTorch's \texttt{max\_memory\_allocated()} counter).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.79cm,y=.6cm,font=\small]
+\foreach \y/\n/\a/\b in {4/weights/0/10,3/hidden states/1/8,2/logits/4/6,1/gradients/5/10,0/update scratch/9/10}{
+\node[left] at (0,\y+.28) {\n};
+\fill[teal!24,draw=teal] (\a,\y) rectangle (\b,\y+.55);}
+\draw[very thick,ochre,dashed] (5.5,-.3) -- (5.5,5);
+\draw[->] (0,-.5) -- (10.5,-.5) node[right] {time};
+\end{tikzpicture}
+\caption{Live tensor intervals across one training step. A vertical slice identifies simultaneously resident allocations; bar heights index distinct tensor classes rather than byte counts.}
+\end{figure}
+
+At large vocabularies ($|V|=131{,}072$) and long contexts ($BT=8{,}192$), the final hidden state occupies only $64\text{ MiB}$ in BF16 ($d=4096$), whereas materialising the full logit tensor $HE^\top\in\mathbb R^{BT\times |V|}$ consumes $2\text{ GiB}$ in BF16 plus $4\text{ GiB}$ when \texttt{cross\_entropy} upcasts logits to FP32, often causing the single highest memory spike in the entire step. Chunking along the token axis (or running a fused chunked cross-entropy kernel that computes forward log-sum-exp and immediate $\partial L/\partial H_c$, $\partial L/\partial E$ in SMEM/tiles without storing full $BT\times |V|$ logits for backward) eliminates that $6\text{ GiB}$ spike completely.
+
+\subsection{Online Rescaled Softmax and FlashAttention}
+
+Standard attention materialises the $T\times T$ score and probability matrices in HBM for every head: at $T=8{,}192$ and $32$ heads, a single sequence's BF16 attention matrix occupies $4\text{ GiB}$ per layer. FlashAttention~\cite{sflash} computes exact (unapproximated) softmax attention in $O(T)$ HBM memory by streaming key-value tiles through on-chip SRAM (\texttt{SMEM}) and combining partial row statistics via an associative online rescaling monoid.
+
+Suppose a single query attends to two disjoint key blocks $A$ and $B$ with scores $s_j$ and value vectors $v_j$. Recording only local softmax outputs inside $A$ and $B$ loses their relative partition weights, and exponentiating raw scores without subtracting the local maximum overflows floating point. For any nonempty block $A$ of unmasked scores, store the triple
+\[
+ m_A=\max_{j\in A}s_j,\qquad
+ \ell_A=\sum_{j\in A}e^{s_j-m_A},\qquad
+ z_A=\sum_{j\in A}e^{s_j-m_A}v_j .
+\]
+To merge two disjoint nonempty blocks $A$ and $B$, let $m = \max(m_A, m_B)$ and rescale each summary to the common baseline $m$:
+\[
+ (m_{A\cup B},\ \ell_{A\cup B},\ z_{A\cup B})
+ =
+ \bigl(m,\ e^{m_A-m}\ell_A+e^{m_B-m}\ell_B,\
+       e^{m_A-m}z_A+e^{m_B-m}z_B\bigr).
+\]
+After sweeping all key-value tiles in SRAM, write only the final output $o = z/\ell$ and the scalar log-normaliser $h = m + \log\ell$ back to HBM. Empty (fully masked) tiles are skipped so $(-\infty) - (-\infty)$ never arises.
+
+\begin{lstlisting}[language=Python,caption={Scalar Reference for Tiled Online Softmax Attention}]
+from math import exp, fsum, isclose
+
+def attend(blocks):
+    m, den, num = None, 0.0, 0.0
+    for block in blocks:  # Allowed (score, scalar value) pairs
+        if not block:
+            continue
+        high = max(s for s, _ in block)
+        if m is not None:
+            high = max(m, high)
+        r = 0.0 if m is None else exp(m - high)
+        den = r*den + fsum(exp(s-high) for s, _ in block)
+        num = r*num + fsum(exp(s-high)*v for s, v in block)
+        m = high
+    if m is None:
+        raise ValueError("empty attention row")
+    return num / den
+
+a = [(999, 2), (1000, 3)]
+b = [(1001, 7)]
+assert isclose(attend([a, [], b]), attend([b + a]))
+\end{lstlisting}
+
+During the backward pass, FlashAttention reloads tiles of $Q, K, V, o$ and $h$ into SRAM, recomputes $s_j = q^\top k_j/\sqrt{d_h}$ and exact probabilities $p_j = \exp(s_j - h)$ on chip without ever reading an $O(T^2)$ matrix from HBM, and uses the pre-computed scalar $g^\top o = \sum_i p_i g^\top v_i$ for upstream gradient $g = \partial L/\partial o$ to evaluate
+\[
+ \frac{\partial L}{\partial s_j}
+   =p_j\left(g^\top v_j-\sum_i p_i g^\top v_i\right)
+   =p_j g^\top(v_j-o),
+\]
+accumulating $\partial L/\partial q = \sum_j (\partial L/\partial s_j) k_j/\sqrt{d_h}$, $\partial L/\partial k_j$, and $\partial L/\partial v_j = p_j g$ directly in SRAM registers. Causal masking skips tiles strictly above the diagonal, while packed multi-document sequences require passing cumulative document offsets (\texttt{cu\_seqlens}) so diagonal/boundary tiles mask cross-document pairs (Chapter~\ref{d:pack}). On Blackwell (\texttt{sm\_100}), where Tensor Core GEMM throughput grew twice as fast as scalar exponential units, FlashAttention-4~\cite{sflashfour} overlaps asynchronous Tensor Memory GEMMs with polynomial software \texttt{exp2} emulation and skips rescaling multiplications whenever a tile's local maximum does not exceed the running maximum $m$ ($e^{m - m}=1$).
+
+\subsection{Selective and Segmented Activation Recomputation}
+
+Even with $O(T)$ FlashAttention storage, saving every intermediate linear projection across $L=80$ layers at long context exhausts $80\text{ GB}$ HBM. Partitioning $L$ layers into $\lceil L/k\rceil$ checkpoints of $k$ layers each, saving boundary residual tensors of size $a$ and replaying one $k$-layer segment at a time with internal activation footprint $bk$ during backward~\cite{sremat}, bounds activation memory by $a\lceil L/k\rceil + bk$, minimised near $k^* = \sqrt{aL/b}$. Better still is \emph{selective} activation recomputation~\cite{sselective}: because FlashAttention already recomputes the expensive-to-store, cheap-to-recompute softmax intermediates while large dense GEMMs ($QKV$, SwiGLU projections) have high FLOP cost per byte saved, selectively checkpointing only bandwidth-bound elementwise intermediates (RMSNorm outputs, SwiGLU activation products, dropout masks) cuts activation memory by $50\text{ to }70\%$ for less than $5\text{ to }10\%$ extra FLOPs instead of the $33\%$ compute tax of full-layer rematerialisation. Whenever recomputation is active, ensure deterministic RNG state restoration for any stochastic operation and verify that no layer mutates running buffers twice across forward and replay.
+
+\subsection{MoE Activation Multiplication, Host Offloading and Paged Stashes}\label{sys:moeoffload}
+
+Count saved forward activations per token inside a fine-grained top-$k$ MoE layer. Before the router dispatches tokens, one BF16 residual vector of width $d=4096$ occupies $8\text{ KiB}$. Once the permute kernel fans each token out to $k=8$ selected experts, every token generates $k$ separate up-projected and SwiGLU intermediate rows ($2kf$ scalars before activation plus $kf$ scalars entering the down-projection), multiplying FFN activation memory up to $k$-fold relative to a dense layer of equal single-expert width. At $T=8192$ and $L=60$ layers, naive MoE activation storage exhausts $80\text{ GB}$ HBM even when static weights are sharded across $64$ EP ranks.
+
+Yan et al.~\cite{megcoremoe} and Tazi et al.~\cite{moehandbook} reclaim that HBM without paying the $24\%$ to $33\%$ throughput penalty of full-layer rematerialisation (which also blocks \texttt{1F1B} EP communication overlap) by separating compute scratch, cheap intermediates and bulky GEMM inputs:
+\begin{itemize}
+\item \textbf{Selective On-Chip Recomputation of Bandwidth-Bound Stages.} Discard the outputs of \texttt{RMSNorm}, token permutation and the elementwise SwiGLU product (\texttt{moe\_act}) during forward, recreating them in SRAM immediately prior to each layer's backward grouped GEMMs.
+\item \textbf{Asynchronous Pinned-Host Offloading.} Stream large Tensor Core inputs (\texttt{core\_attn}, \texttt{attn\_proj} and the $k$-fold dispatched \texttt{expert\_fc1} buffer) asynchronously over PCIe Gen5 or NVLink-C2C into pinned host DRAM on a dedicated D2H stream while later layers compute, keeping the final layer group resident in HBM so backpropagation begins immediately while earlier groups prefetch one step ahead on an H2D stream (cutting peak reserved HBM by $18\%$ at only $2\%$ throughput cost on H100 DeepSeek-V3 shapes~\cite{megcoremoe,moehandbook}; taper offload bytes across later pipeline stages that hold fewer in-flight microbatches).
+\item \textbf{CUDA-Graph \texttt{paged\_stash} Pools and Busiest-Rank Memory Telemetry.} Capturing a variable-load MoE inside static CUDA Graphs normally forces every layer to pre-reserve worst-case capacity buffers until backward, often $>10\times$ larger than the valid tokens routed to that rank~\cite{megcoremoe}. Megatron-Core's \texttt{paged\_stash}~\cite{megcoremoe,moehandbook} executes all layers inside \emph{one shared worst-case compute scratch buffer} and copies only valid unpadded FP8/NVFP4 expert activations into compact fixed-size HBM pages for backward. Finally, never judge MoE memory safety from data-parallel rank $0$ logs alone: under global-batch balancing, the busiest EP rank holds proportionally more dispatched activations and OOMs first, so always reduce $\max_r \texttt{max\_memory\_allocated()}$ across all ranks.
+\end{itemize}
+
+\chapter{Parallelism Topologies, Interconnect Physics and Frameworks}\label{sys:distribution}
+
+In a multi-GPU job where each process (rank) drives one accelerator, a local tensor buffer can represent three distinct mathematical objects: a replicated copy identical across ranks, a disjoint coordinate or sequence shard of a global tensor, or an unreduced partial sum whose missing summands live on peer ranks. Every distributed gradient or throughput bug traces back to mismatched semantics across a collective boundary.
+
+\section{Global Token Reductions Across Unequal Microbatches}
+
+Suppose data-parallel replica $r\in\{1,\dots,R\}$ evaluates a sum of token losses $S_r$ over $n_r$ unmasked target tokens. The true global mean loss per supervised token is
+\[
+ L=\frac{\sum_{r=1}^R S_r}{\sum_{r=1}^R n_r}.
+\]
+Because PyTorch DDP and FSDP average gradients across the $R$ replicas (dividing the summed replica gradients by $R$), replica $r$ must backpropagate the rescaled local scalar $R S_r / \sum_{j=1}^R n_j$, not its local average $S_r/n_r$. When replica $1$ scores $1$ token with loss $9$ and replica $2$ scores $9$ tokens with loss $1$ each, averaging local means yields $5.0$, whereas the true pooled token loss is $18/10 = 1.8$. Even when losses appear identical, say $(w-1)^2$ on the $1$-token replica and $(w+1)^2$ on each of the $9$ tokens at $w=0$, averaging local derivatives gives $\frac12(-2 + 2) = 0$, freezing $w$, whereas differentiating the true global objective gives $(-2 + 9\cdot 2)/10 = +1.6$. The exact same weighting bug arises on a single GPU during gradient accumulation across variable-length or variably masked multimodal microbatches.
+
+\begin{lstlisting}[language={},caption={Gradient Accumulation with Exact Global Token Normalisation}]
+parts = plan_local_microbatches_for_next_update()
+local_count = sum(count_targets(p) for p in parts)
+N = all_reduce_sum(local_count, replica_group)
+if N > 0:
+    zero_gradients()
+    for p in parts:
+        with gradient_sync_disabled():
+            logits = forward(p)
+            s = sum_valid_losses(logits, p)
+            backward(s * replica_count / N)
+    average_gradients_once(replica_group)
+    clip_and_step()
+\end{lstlisting}
+
+Notice two edge cases: a replica whose microbatches happen to contain zero supervised tokens ($n_r=0$, common in heavily masked multimodal or SFT batches) must still participate in every collective synchronisation with a zero-multiplied dummy backward graph, and tensor-parallel peers sharing the same physical sequence must only be counted once in $N$.
+
+\section{State Sharding with ZeRO and FSDP2}
+
+Mathematically, an \texttt{all\_reduce} of a vector of size $S$ across $R$ ranks decomposes into a \texttt{reduce\_scatter} (summing the $R$ vectors and leaving rank $r$ with slice $r$ of size $S/R$) followed by an \texttt{all\_gather} (broadcasting each rank's slice of size $S/R$ to reconstruct the full vector of size $S$ everywhere). ZeRO~\cite{szero} and PyTorch Fully Sharded Data Parallel (\texttt{FSDP2}~\cite{fsdp}) exploit the window between those two halves to eliminate redundant static memory across data-parallel replicas:
+\begin{itemize}
+\item \textbf{ZeRO-1 (Optimiser State Sharding).} Replicate working weights and gradients, \texttt{reduce\_scatter} gradients (or slice reduced gradients), step FP32 master weights and Adam moments exclusively on the $1/R$ parameter slice owned by rank $r$, and \texttt{all\_gather} updated working weights, dropping static memory from $16\text{ bytes/param}$ to $4 + 12/R\text{ bytes/param}$.
+\item \textbf{ZeRO-2 (Gradient + Optimiser Sharding).} Stream \texttt{reduce\_scatter} layer by layer during backpropagation and immediately free full layer gradients once reduced, lowering persistent bytes to $2 + 14/R\text{ bytes/param}$.
+\item \textbf{ZeRO-3 / FSDP2 (Full Parameter, Gradient and Optimiser Sharding).} Partition working BF16 weights as well ($16/R\text{ bytes/param}$ persistent state), prefetching layer $l+1$ via an asynchronous \texttt{all\_gather} on a dedicated communication stream while Tensor Cores execute layer $l$, freeing full weights after layer $l$ completes, and repeating the overlapped \texttt{all\_gather} + \texttt{reduce\_scatter} pipeline during backward. Unlike flat-buffer FSDP1, PyTorch \texttt{FSDP2} (\texttt{fully\_shard} built on \texttt{DTensor}~\cite{fsdp,engShard}) shards each parameter tensor cleanly along dimension $0$ without fragile concatenation padding, simplifying mixed-precision policies, meta-device initialisation, LoRA freezing, and 2D/3D composition with Tensor Parallelism (\texttt{HSDP} sharding within high-bandwidth NVLink islands or small multi-node pods and replicating across pods).
+\end{itemize}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Persistent Static Memory per Rank for a Dense 7B Model Under Mixed-Precision AdamW}
+\begin{tabular}{lrr}
+\toprule
+Sharding level & Bytes per parameter & Memory at $R=8$ (GB)\\
+\midrule
+Unsharded DDP & $16$ & 112.00\\
+ZeRO-1 (masters + moments) & $4+12/R$ & 38.50\\
+ZeRO-2 (+ gradients) & $2+14/R$ & 26.25\\
+ZeRO-3 / FSDP2 (+ working weights) & $16/R$ & 14.00\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Remember to add two live unsharded layer buffers (current + prefetched layer in forward; current + prefetched + reducing gradient buffer in backward) to the $16N/R$ baseline of ZeRO-3/FSDP2, and verify that per-layer compute time $t_{\mathrm{comp}}$ exceeds \texttt{all\_gather} transfer time $S_{\mathrm{layer}}/B_{\mathrm{link}}$; if microbatch token count is too small, FSDP2 stalls on exposed weight gathers at every single layer.
+
+\section{Tensor, Sequence and Context Ring Parallelism}
+
+When a single layer's activations or weight products exceed single-GPU limits, or when global batch size $B$ limits the number of data-parallel replicas, Megatron-LM Tensor Parallelism (\texttt{TP}~\cite{meglm,smega}) partitions matrix multiplications \emph{within} each transformer block. For an MLP $Y = \phi(XA)B$ (or SwiGLU $\bigl(\operatorname{SiLU}(XU)\odot(XW)\bigr)C$), split the expanding matrix $A = [A_1\ \cdots\ A_q]$ columnwise and the contracting matrix $B = [B_1^\top\ \cdots\ B_q^\top]^\top$ rowwise across $q$ TP ranks:
+\[
+ Y=\sum_{i=1}^q\phi(XA_i)B_i .
+\]
+Each rank evaluates its local nonlinearity $\phi(XA_i)$ (or local elementwise product $\operatorname{SiLU}(XU_i)\odot(XW_i)$) without any intermediate communication; a single collective at the end of the MLP sums $\sum_i Y_i$. Multi-head (and GQA) attention splits identically by assigning $h/q$ query heads and $g/q$ KV groups (requiring $q\mid g$) to each TP rank, computing local attention independently, and summing row-partitioned output projections $O_i$ across the $q$ ranks.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=Stealth,box/.style={draw=teal,fill=teal!6,rounded corners=2pt,inner sep=5pt}]
+\node[box] (x) at (0,0) {$X$};
+\foreach \i/\y in {1/1,2/-1}{
+\node[box] (a\i) at (2.5,\y) {$\phi(XA_\i)$};
+\node[box] (b\i) at (5.2,\y) {$Y_\i$};
+\draw[->] (x) -- (a\i);
+\draw[->] (a\i) -- node[above] {$B_\i$} (b\i);}
+\node[box] (sum) at (7.9,0) {$Y_1+Y_2$};
+\draw[->] (b1) -- (sum);
+\draw[->] (b2) -- (sum);
+\end{tikzpicture}
+\caption{Two-way tensor-parallel MLP block. The expanded intermediate state $\phi(XA_i)$ never crosses the interconnect; only the contracted $d$-dimensional outputs enter the reduction.}
+\end{figure}
+
+Pure TP replicates the residual stream, dropout and RMSNorm activations across all $q$ ranks. \textbf{Sequence Parallelism (\texttt{SP}~\cite{sselective})} eliminates that redundancy at zero extra communication bytes: instead of issuing an \texttt{all\_reduce} on $\sum_i Y_i$, issue a \texttt{reduce\_scatter} along the sequence dimension $T \to T/q$ so each TP rank holds all $d$ channels for $1/q$ of the tokens, execute residual addition and RMSNorm locally on $T/q$ tokens, and \texttt{all\_gather} the normalised activations ($T/q \to T$) immediately before the next column-parallel projection (overlapping the \texttt{all\_gather} with the first GEMM chunks). Because \texttt{reduce\_scatter} + \texttt{all\_gather} moves the exact same byte volume as one \texttt{all\_reduce} while running in the blocking critical path of every single layer, TP+SP must remain strictly inside a single high-bandwidth NVLink/Infinity-Fabric domain ($q\le 8$, or $q\le 72$ on NVL72 racks), never across standard inter-node Ethernet or InfiniBand.
+
+At long contexts ($T\ge 32{,}768$ to $10^6$), even $T/8$ sequence-parallel activations and KV buffers overflow one node's memory. \textbf{Context Parallelism (\texttt{CP} / Ring Attention~\cite{sring})} shards the sequence across $C$ ranks while keeping full heads on each rank: rank $c$ holds query shard $Q_c$ stationary and circulates $(K_c, V_c)$ blocks around a logical ring in $C$ steps, merging partial attention outputs via the exact online $(m, \ell, z)$ rescaling identity of Section~\ref{sys:memory} while overlapping P2P KV send/receive with local FlashAttention compute. Because causal masking gives token $1$ only $1$ key and token $T$ all $T$ keys, naive contiguous sequence slicing leaves rank $0$ idle while rank $C-1$ does $2\times$ the average work; \textbf{striped / zig-zag context partitioning} assigns each rank a symmetric pair of early and late chunks $(c, 2C - 1 - c)$ whose combined causal key count equals $T+1$ on every rank (generalised to per-document balanced slicing when varlen document packing is active~\cite{smolplay}).
+
+\section{Pipeline Stages, Expert Traffic and Joint Placement}
+
+When a model spans multiple nodes and inter-node bandwidth is too narrow for TP, \textbf{Pipeline Parallelism (\texttt{PP}~\cite{meglm})} assigns contiguous blocks of layers to $p$ stages connected only by point-to-point hidden-state activations ($2bTd$ bytes per microbatch). Splitting a global step into $m$ microbatches under a \texttt{1F1B} (one-forward-one-backward) steady-state schedule bounds peak live in-flight activation sets to $p$ (independent of $m$) while leaving a startup-and-drain pipeline bubble fraction of
+\[
+ f_{\mathrm{bubble}} = \frac{p-1}{m+p-1}.
+\]
+At $p=8, m=8$, nearly half the silicon time ($7/15 \approx 46.7\%$) is bubble; raising $m=64$ shrinks the bubble below $10\%$, and interleaved virtual stages or backward weight-gradient splitting (\texttt{Zero-Bubble} / \texttt{DualPipe} derived in Chapter~\ref{cr:placement}) eliminates most of the remaining idle slots. Balance stage durations empirically rather than assigning $L/p$ blocks blindly: stage $0$ (token/vision embeddings) and stage $p-1$ (large-$|V|$ readout projection + cross-entropy loss) carry heavy extra compute and memory that starve interior stages unless given $1\text{ to }2$ fewer transformer blocks. Watch Multi-Token Prediction (\texttt{MTP}, Chapter~\ref{block}) placement in particular: defaulting an MoE MTP block onto stage $p-1$ beside the shared readout head adds roughly $1.7\times$ a standard MoE layer's compute to that single stage, inflating 8-stage step time by $37\%$ until custom pipeline layouts deduct backbone layers from stage $p-1$ (recovering up to $40\%$ end-to-end throughput~\cite{moehandbook}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.70cm,y=.74cm,font=\small]
+\foreach \s in {0,1,2}{
+\node[left] at (0,-\s) {stage \s};
+\foreach \j in {0,1,2,3}{
+\pgfmathtruncatemacro{\k}{\j+1}
+\draw[fill=teal!20] (\s+\j,-\s-.37) rectangle ++(1,.74) node[pos=.5] {F\k};
+\draw[fill=ochre!20] (8-\s+\j,-\s-.37) rectangle ++(1,.74) node[pos=.5] {B\k};}}
+\draw[->] (0,-2.7) -- (12.6,-2.7) node[right] {time};
+\end{tikzpicture}
+\caption{All-forward-then-backward schedule for $m=4$ microbatches across $p=3$ stages. Switching to steady-state \texttt{1F1B} alternates forward and backward as soon as the pipeline fills, capping live activation memory at $p$ microbatches on stage $0$.}
+\end{figure}
+
+In sparse MoE models, \textbf{Expert Parallelism (\texttt{EP})} distributes the $E$ routed experts across $R_{\mathrm{EP}}$ devices and uses \texttt{all\_to\_all} dispatch and combine collectives to route each token to its $k$ selected expert owners and return weighted outputs. For $n$ tokens of width $d$ at $b$ bytes/element with cross-boundary fraction $f$, forward+backward dispatch and combine transfer $4nkfbd$ bytes per MoE layer ($1.5\text{ GiB}$ per layer at $n=8192, k=8, d=4096, b=2, f=3/4$), and heavily co-selected expert pairs~\cite{scoupling} allow node-level deduplication (analysed in Chapter~\ref{cr:placement}). Note how multi-dimensional process meshes fold \texttt{EP} into \texttt{DP} rather than multiplying GPU count twice: for a $2\text{T}$-parameter MoE ($80\text{B}$ shared attention/dense parameters, $1{,}920\text{B}$ expert parameters) with $R_{\mathrm{PP}}=16$, $R_{\mathrm{TP}}=8$, and $16$ data-parallel groups across $16\times 8\times 16 = 2{,}048$ GPUs, the $16$ data-parallel groups simultaneously serve as $R_{\mathrm{EP}}=16$ expert-parallel partitions (each GPU holding $80/128 = 0.625\text{B}$ shared parameters and $1920/2048 = 0.9375\text{B}$ expert parameters, or $25\text{ GB}$ total AdamW state).
+
+\section{Utilisation Numerators, Interconnect Topologies and Frameworks}\label{sys:performance}
+
+Forecasting run completion from median step time understates true wall-clock duration whenever right-skewed straggler tails occur: if $90\%$ of steps take $2.5\text{ s}$ and $10\%$ take $10.0\text{ s}$, the median remains $2.5\text{ s}$ ($6.90\text{ days}$ for $1\text{T}$ tokens at $2^{22}$ tokens/step) while the true mean is $3.25\text{ s}$ ($8.97\text{ days}$ before checkpointing and hardware outages). Always divide retained tokens by total elapsed wall-clock seconds, and report Model FLOPs Utilisation (\texttt{MFU}) using the exact causal-attention-inclusive numerator from Chapter~\ref{foundations}:
+\[
+ F_{\mathrm{step}} = B\bigl(6N_{\mathrm{active}}T + 6dLT(T+1)\bigr),
+\]
+excluding activation-recomputation overhead (which inflates Hardware FLOPs Utilisation \texttt{HFU} without advancing training tokens) and dividing against dense BF16/FP8 Tensor Core peak rather than advertised $2{:}4$-structured-sparsity inference marketing figures.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+\draw[->] (0,0) -- (9.4,0) node[below left] {operations per byte};
+\draw[->] (0,0) -- (0,3.7) node[above right] {operations per second};
+\draw[thick,teal] (0,0) -- (4,3) -- (9,3);
+\draw[dotted] (4,3) -- (4,0) node[below] {$P/H$};
+\node[above] at (7,3) {compute bound $P$};
+\node[rotate=36.87,above] at (2,1.5) {bandwidth bound};
+\fill[ochre] (6,1.8) circle (2pt) node[right] {measurement};
+\end{tikzpicture}
+\caption{Roofline upper bound $\min(P, H\cdot F/Q)$. An operating point strictly below both ceilings diagnoses launch gaps, low SM occupancy, or exposed communication barriers.}
+\end{figure}
+
+\subsection{PCIe/NUMA Topology, NVLink SHARP and NVSHMEM}
+
+On a ring of $R$ ranks with per-hop startup latency $\alpha$ and unidirectional link bandwidth $B_{\mathrm{link}}$, a ring \texttt{all\_reduce} of payload $S$ bytes executes $R-1$ \texttt{reduce\_scatter} steps and $R-1$ \texttt{all\_gather} steps of chunk size $S/R$, taking
+\[
+ t_{\mathrm{ring}} \simeq 2(R-1)\alpha + \frac{2(R-1)}{R}\frac{S}{B_{\mathrm{link}}}.
+\]
+Modern GPU nodes deviate dramatically from flat ring assumptions in three ways that every systems engineer must verify with \texttt{lstopo} (\texttt{hwloc}) and \texttt{nvidia-smi topo -m}~\cite{smolplay}:
+\begin{enumerate}
+\item \textbf{PCIe Switches and Dual-Socket NUMA Affinity.} On an 8-GPU H100/B200 server, pairs of GPUs typically share dedicated PCIe Gen5 switches together with dedicated 400 Gb/s InfiniBand or RoCE NICs (\texttt{mlx5\_0}..\texttt{mlx5\_7}), split four-and-four across two CPU NUMA sockets. If a dataloader worker or NCCL proxy thread on rank $0$ (NUMA node $0$) binds to CPU cores on NUMA node $1$ or drives a NIC on the opposite PCIe root complex, every DMA packet traverses the inter-socket UPI/Infinity-Fabric CPU interconnect, halving RDMA throughput and injecting latency jitter. Always bind each rank's CPU affinity and \texttt{NCCL\_IB\_HCA} / \texttt{UCX\_NET\_DEVICES} to its local PCIe/NUMA island.
+\item \textbf{NVLink vs.\ NVLink SHARP (\texttt{NVLS}) and \texttt{all\_reduce} vs.\ \texttt{all\_to\_all}.} Each H100 SXM5 exposes $18$ fourth-generation NVLink lanes delivering $450\text{ GB/s}$ unidirectional ($900\text{ GB/s}$ bidirectional) bandwidth into four on-board NVSwitch ASICs. Under a classical ring \texttt{all\_reduce}, effective algorithm bandwidth $S/t_{\mathrm{ring}} \approx \frac{R}{2(R-1)} B_{\mathrm{link}}$ would plateau below $\frac{8}{14}\times 450 \approx 257\text{ GB/s}$ (roughly $220\text{ to }370\text{ GB/s}$ in practice). With \textbf{NVLink SHARP (\texttt{NVLS})}, however, the NVSwitches themselves contain in-network floating-point ALU pipelines: each GPU writes its shard once to the switch, the switch reduces all $8$ inputs in hardware and multicasts the result back, allowing \texttt{nccl-tests} \texttt{all\_reduce\_perf} on an 8-H100 node to sustain $\sim 480\text{ GB/s}$ algorithm bandwidth, \emph{exceeding} the $450\text{ GB/s}$ single-direction wire speed. By contrast, MoE \texttt{all\_to\_all} routes distinct unicast payloads between every $(u,v)$ pair and cannot use in-switch multicast reductions, dropping intra-node \texttt{all\_to\_all} bandwidth to $\sim 340\text{ GB/s}$ and inter-node \texttt{all\_to\_all} across $8\times 400\text{ Gb/s}$ rail-optimised fabrics to $45\text{ to }81\text{ GB/s}$ under routing skew~\cite{ds,smolplay}.
+\item \textbf{Device-Initiated One-Sided Collectives (\texttt{NVSHMEM}).} Standard NCCL collectives coordinate multi-peer send/receive queues synchronously across streams, which introduces launch and barrier stalls on irregular, dynamic-size MoE token dispatches. Partitioned Global Address Space libraries such as \textbf{NVSHMEM}~\cite{engNVSHMEM} (used beneath DeepSeek-V3's IBGDA/DeepEP dispatch kernels~\cite{ds,dsinsights,dsopeninfra}) map peer HBM and InfiniBand GPUDirect Async queues directly into SM address space, allowing GPU threads inside a persistent kernel to issue asynchronous one-sided RDMA \texttt{put} operations and atomic completion flags without round-tripping through host CPU proxy threads. For complementary derivations of 2D/3D torus ICI collective latencies and roofline sharding notation on TPU pods, compare Google DeepMind's \emph{How to Scale Your Model}~\cite{scalingbook}.
+\end{enumerate}
+
+\subsection{Pretraining Frameworks in Practice}
+
+Choosing or writing a distributed trainer trades maximum multi-dimensional overlap against code transparency and modification velocity~\cite{ultrascale,smolplay,cs336}:
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Framework & Core architecture & Frontier trade-off\\
+\midrule
+Megatron-LM / Megatron-Core~\cite{meglm,engMeg} & Full 5D (\texttt{TP}+\texttt{SP}+\texttt{CP}+\texttt{PP}+\texttt{EP}), interleaved \texttt{1F1B}, fused CUDA/TE FP8 & Highest out-of-the-box MFU at $1{,}000+$ GPUs and giant MoEs; rigid abstraction tree slows novel architecture prototyping.\\
+DeepSpeed~\cite{szero} & ZeRO-1/2/3 engine wrapping arbitrary PyTorch \texttt{nn.Module}s & Fast onboarding for dense models up to moderate cluster sizes; higher Python dispatch overhead and less native 5D MoE overlap.\\
+TorchTitan / OLMo-core~\cite{titan,crolmo,olmocookbook} & Composable PyTorch-native \texttt{DTensor} (\texttt{FSDP2} + \texttt{TP} + \texttt{PP} + \texttt{CP}/\texttt{EP}), \texttt{torch.compile}, Float8 & Clean, hackable codebases built on upstream PyTorch compiler and distributed primitives with open ablation recipes.\\
+Nanotron~\cite{ultrascale,smolplay} & Explicit lightweight 3D/4D PyTorch parallelism (\texttt{TP}+\texttt{PP}+\texttt{DP}/\texttt{ZeRO-1}) & Minimal indirection for rapid ablation debugging (used across $4{,}000+$ scaling sweeps and SmolLM3~\cite{smollm3}) while sustaining $>50\%$ H100 MFU.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+Whichever stack you adopt, benchmark end-to-end tokens per GPU-second at your actual sequence length, vocabulary size and checkpointing cadence before locking a cluster reservation, and validate gradient equivalence against a single-device FP64/FP32 reference step as demonstrated in Chapter~\ref{eng:run}.

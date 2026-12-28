@@ -1,0 +1,185 @@
+\documentclass[11pt,openany,oneside]{book}
+\usepackage[paperwidth=7.45in,paperheight=10.15in,textwidth=5.65in,textheight=8.5in,centering,headheight=16pt,headsep=16pt,footskip=28pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{newpxtext}
+\usepackage[scaled=.94]{sourcesanspro}
+\usepackage{inconsolata}
+\usepackage{amsmath,amssymb,amsthm,newpxmath}
+\usepackage{microtype,graphicx,booktabs,tabularx,listings,verbatim,tikz,fancyhdr,titlesec,caption,xurl}
+\usepackage[skip=6pt plus 1pt minus 1pt,indent=0pt,tocskip=0pt]{parskip}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,patterns,matrix,backgrounds,decorations.pathreplacing}
+\definecolor{ink}{HTML}{102B40}
+\definecolor{teal}{HTML}{006966}
+\definecolor{forgePurple}{HTML}{7C3AED}
+\definecolor{forgeBlue}{HTML}{1558D6}
+\definecolor{ochre}{HTML}{A85419}
+\usepackage[colorlinks,linktoc=all,linkcolor=forgePurple,citecolor=forgePurple,
+  urlcolor=forgeBlue,filecolor=forgeBlue,menucolor=forgePurple,runcolor=forgeBlue,
+  pdfauthor={Anupam Gupta},pdfsubject={Version 2.2.1},pdfinfo={Copyright={(c) Anupam Gupta},License={LicenseRef-MITNC-1.1}},pdftitle={Pretraining Language and Multimodal Models},bookmarksnumbered]{hyperref}
+\titleformat{\part}[display]{\sffamily\bfseries\color{ink}}{\color{teal}\Large Part \thepart}{12pt}{\titlerule[1pt]\vspace{16pt}\Huge}
+\titleformat{\chapter}[display]{\sffamily\bfseries\color{ink}\raggedright}{\large\color{teal}\chaptertitlename\ \thechapter}{6pt}{\Huge}
+\titlespacing*{\chapter}{0pt}{5pt}{20pt}
+\titleformat{\section}{\large\sffamily\bfseries\color{forgePurple}}{\thesection}{.65em}{}
+\titleformat{\subsection}{\normalsize\sffamily\bfseries\color{forgePurple}}{\thesubsection}{.6em}{}
+\setcounter{tocdepth}{1}
+\setcounter{secnumdepth}{2}
+\pagestyle{fancy}\fancyhf{}
+\renewcommand{\chaptermark}[1]{\markboth{#1}{}}
+\fancyhead[L]{\small\sffamily\color{ink}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\sffamily\bfseries\color{teal}\thepage}
+\renewcommand{\headrulewidth}{.3pt}
+\captionsetup{font={small,sf},labelfont={bf,color=teal},labelsep=period}
+\lstset{basicstyle=\small\ttfamily,backgroundcolor=\color{ink!4},keywordstyle=\bfseries\color{teal},commentstyle=\color{ochre},columns=fullflexible,keepspaces=true,breaklines=true,showstringspaces=false,frame=single,framerule=0pt,framesep=4pt,xleftmargin=4pt,xrightmargin=4pt,aboveskip=10pt,belowskip=10pt}
+\setlength{\emergencystretch}{2em}
+\raggedbottom
+\newtheorem{proposition}{Proposition}[chapter]
+\renewcommand{\bibname}{References}
+\makeatletter\let\tableinput\@@input\makeatother
+
+% The only included PDFs are opaque glyphs from the same Pango renderer.
+% Cairo puts a page group on each sample, including those in one table.
+\ifdefined\pdfsuppresswarningpagegroup\pdfsuppresswarningpagegroup=1\relax\fi
+\DeclareRobustCommand{\sampleglyph}[1]{\raisebox{-.24\height}{%
+\ifcsname specialglyph#1\endcsname\csname specialglyph#1\endcsname
+\else\includegraphics[height=16pt]{glyphs/#1.pdf}\fi}}
+\newcommand{\specialglypheh}{\includegraphics[height=12pt]{glyphs/aone.pdf}\includegraphics[height=12pt]{glyphs/bone.pdf}}
+\newcommand{\specialglyphev}{\shortstack{\includegraphics[height=8pt]{glyphs/aone.pdf}\\[-2pt]\includegraphics[height=8pt]{glyphs/bone.pdf}}}
+\newenvironment{scriptrows}{\begin{center}\small\setlength{\tabcolsep}{4pt}\renewcommand{\arraystretch}{1.65}
+\begin{tabular}{llrrrrrrr}\toprule Probe&Input&Bytes&$U$&$G$&Q&B&W&Cuts\\\midrule}
+{\bottomrule\end{tabular}\end{center}}
+\newcommand{\bookversion}{2.2.1}
+\newcommand{\stationmap}[2]{%
+\begin{tikzpicture}[font=\sffamily\small,thick]
+\node[anchor=east] at (-.18,0) {Railway station};
+\foreach \h/\numbertext/\place/\colour in {.58/#1/Park/forgePurple,-.58/#2/Lake/forgeBlue}{
+  \draw[\colour,very thick] (0,0) -- (.9,0) -- (1.48,\h) -- (5,\h);
+  \node[draw=\colour,fill=white,rounded corners=2pt,minimum width=10mm] at (3.2,\h) {\numbertext};
+  \draw[\colour,fill=white] (5,\h) circle (2.3pt);
+  \node[anchor=west] at (5.18,\h) {\place};}
+\draw[ink,fill=white] (0,0) circle (2.8pt);
+\end{tikzpicture}}
+\begin{document}
+\frontmatter
+\fancypagestyle{booktitle}{%
+  \fancyhf{}
+  \fancyhead[L]{\sffamily\small\color{ink}December 2026}
+  \fancyhead[R]{\sffamily\small\color{ink}Version \bookversion}
+  \renewcommand{\headrulewidth}{.45pt}}
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+\thispagestyle{booktitle}
+\centering
+\vspace*{1.25cm}
+{\color{ink}\fontsize{32}{38}\selectfont\bfseries
+ Pretraining Language\\and Multimodal Models\par}
+\vspace{.55cm}
+{\large From a Few Hundred Million to a Few Trillion Parameters\par}
+\vspace{1.3cm}
+{\LARGE Anupam Gupta\par}
+\vfill
+\begin{tikzpicture}[x=.82cm,y=.63cm]
+\foreach \i in {0,...,15}{
+\foreach \j in {0,...,\i}{
+\pgfmathtruncatemacro{\c}{12+mod(\i*23+\j*41+7*\i*\j,65)}
+\fill[teal!\c!ink,rounded corners=2pt] (.91*\i,.69*\j) rectangle +(0.81,.59);
+\ifnum\i=\j\fill[orange!80!white,rounded corners=2pt] (.91*\i,.69*\j) rectangle +(0.81,.59);\fi}}
+\end{tikzpicture}\par
+\vspace{.8cm}
+{\color{ink}\hrule height .45pt}
+{\sffamily\small\color{ink}(c) Anupam Gupta\enspace$\cdot$\enspace
+Book and code under the \hyperlink{licenseterms}{MIT + No Capture License (MITNC-1.1)}\par}
+\end{titlepage}
+\hypersetup{pageanchor=true}
+\thispagestyle{empty}
+\hypertarget{licenseterms}{}
+\pdfbookmark[0]{License for the Book and Code}{booklicense}
+{\sffamily\Large\bfseries\color{ink}License for the Book and Code\par}
+I license this edition of \emph{Pretraining Language and Multimodal Models} and the accompanying code under
+\href{https://github.com/the-shop/mitnc}{MITNC-1.1}.
+This includes my text, figures, \LaTeX{} sources, examples, programs, build scripts and experimental data.
+Third-party material retains its own terms.\par
+\medskip\hrule\medskip
+\begingroup
+\footnotesize\pagestyle{empty}
+\verbatiminput{LICENSE}
+\clearpage
+\endgroup
+\clearpage
+\chapter*{Abstract}
+A passenger asks which bus goes from the railway station to the park. A model can give the correct bus number by reading a route map or by recalling a timetable it saw during training. How can we tell which it did? I use this question to study the design, engineering and evaluation of pretraining runs for language and multimodal models. In a controlled experiment on seating plans, a decoder given the plans and a rule that never sees them both identify the free seats on every withheld example, whereas testing every plan within each edition separates the two procedures. A second paired experiment holds the order and quantity of training text fixed while varying batch size: the smaller batch attains a lower final test loss in every seed, while the evaluation interval bounds what we can infer about wall-clock time to a target loss. Starting from elementary probability, matrix calculus and floating-point arithmetic, I derive the mechanisms behind web curation, multilingual and epigraphic tokenisation, positional encodings, linear-state, recurrent-depth and sparse Mixture-of-Experts architectures, matrix-preconditioned optimisation, multi-stage curricula, accelerator memory and interconnect physics, base-model evaluation and the handoff to post-training alignment and reinforcement learning. The monograph includes executable CPU verification programs alongside worked cluster designs from 350 million to three trillion parameters.
+
+\medskip
+\noindent\textbf{Reproducibility.} The programs, small input records and measurements accompany the manuscript. Appendix~\ref{app:programs} gives the commands for repeating the experiments.
+
+\chapter*{Preface}
+You have just come out of the railway station in a city you are visiting for the first time. You want to go to the park. Two buses are waiting outside. Which one do you take?
+
+\begin{center}
+\stationmap{38}{41}
+\end{center}
+
+You traced the line from the station to the park and read off the number 38. Suppose I had given you the city guide from which I took the map, after extracting the text and discarding all the pictures. Would you still have been able to tell me which bus to take?
+
+Perhaps you would. The timetable on another page may tell you that bus 38 stops at the park. If I give a language model the map and it answers 38, how do I know that it read the map? It may have learnt the timetable when I trained it.
+
+Let us change the map. Interchange 38 and 41, leaving everything else on the map alone. You would now tell me to take bus 41. Somebody who remembered the timetable and did not look at the map would still send me to bus 38. I can ask the model the same question twice, once with each map. What would you conclude if it gave me the right answer both times?
+
+I have written this book for you if you are beginning research on pretraining and want an unbroken path to the decisions made in a frontier laboratory. I assume you can read a short Python program. Every mathematical tool beyond school algebra and scalar differentiation is derived where it first enters the argument, from matrix Jacobians and singular values in Chapter~\ref{foundations} to expectation-maximisation tokenisers, continuous flow transport, parallel prefix scans and collective communication schedules in later parts. If you have yet to write a training program, begin with a pencil and the page in Chapter~\ref{first}.
+
+We start by choosing a seat on the bus. The seating plan is simple enough for you to work out the best attainable prediction before training a model, then check the program against your hand calculation. In Chapter~\ref{head} I trace a change in a word probability back to the matrix entries that produced it. You can run every check on a laptop CPU, inspect the full population of examples and verify each derivative numerically.
+
+You lose that luxury as soon as you collect real documents. In Part~II we decide how to extract text from web archives, filter and deduplicate crawls across dumps, audit contamination and construct subword vocabularies across writing systems. You can follow individual strings in Chinese, Japanese, Korean, South Asian abugidas and Egyptian and Classic Maya inscriptions through \texttt{code/probes.csv} to see which distinctions a tokeniser preserves and which it discards.
+
+A single failure in a pretraining project often spans several parts of this book. Suppose your model finds the bus number in the English guide and fails on the Bengali edition. I would first place the rendered page beside its extracted text. If the text survived extraction, inspect where the context window cut the tokenised sequence in Chapter~\ref{tok:east} and how the shard reader packed the batch in Chapter~\ref{d:pack}. Only after ruling out extraction, tokenisation fertility and truncation would I spend GPU hours changing the mixture or enlarging the network.
+
+If you are responsible for a cluster reservation, Part~VI moves inside the accelerator from registers and Tensor Cores to NVLink switches, InfiniBand fabrics, hardware health checks and multi-dimensional parallelism, culminating in a reproducible PyTorch trainer for NVIDIA and AMD clusters in Chapter~\ref{eng:run}. Part~VIII turns those systems estimates into an experimental strategy: deciding whether to pretrain from scratch, budgeting ablations, selecting low-noise early-signal benchmarks, extending context and preparing the base checkpoint for supervised fine-tuning, preference optimisation and reinforcement learning. Part~IX closes with controlled experiments on gradient verification, batch-size scaling and mechanistic head interventions.
+
+This edition draws on public papers, preprints and technical reports available through December 2026, including open pretraining playbooks and post-mortems. Where a report describes a successful run, I separate the authors' measurements from the controlled experiments required to isolate which design choice produced the gain.
+
+\begingroup
+\colorlet{ink}{forgeBlue}\colorlet{teal}{forgePurple}
+\tableofcontents\clearpage
+\endgroup
+\mainmatter
+\part{The Prediction Problem}
+\input{chapters/start}
+\part{The Training Corpus}
+\input{chapters/data}
+\input{chapters/feed}
+\input{chapters/mixturelab}
+\part{The Network}
+\input{chapters/model}
+\part{Optimisation, Hardware and Distributed Training Systems}
+\input{chapters/systems}
+\input{chapters/cluster}
+\input{chapters/engineering}
+\part{Multimodal Pretraining}
+\input{chapters/media}
+\input{chapters/visualresearch}
+\part{Scale, Experimental Strategy and Post-Training}
+\input{chapters/scale}
+\input{chapters/forecast}
+\input{chapters/eval}
+\part{Experiments on a Training Run}
+\input{chapters/reverse}
+\input{chapters/decision}
+\input{chapters/intervention}
+\appendix
+\input{chapters/work}
+\backmatter
+\cleardoublepage\phantomsection\addcontentsline{toc}{chapter}{References}
+\begin{thebibliography}{999}
+\small\raggedright\setlength{\itemsep}{3pt}
+\input{refs/references}
+\input{refs/scripts}
+\input{refs/epigraphy}
+\input{refs/mixturelab}
+\input{refs/frontier}
+\input{refs/dynamics}
+\input{refs/cluster}
+\input{refs/engineering}
+\input{refs/visualresearch}
+\input{refs/forecast}
+\input{refs/experiments}
+\end{thebibliography}
+\end{document}

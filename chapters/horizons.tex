@@ -1,0 +1,193 @@
+\section{Auxiliary Multi-Token Heads and Exact Speculative Verification}\label{fr:horizons}
+
+A model that has read the first operand of an addition problem cannot in general infer the answer before seeing the second operand, yet an auxiliary head can still be asked to predict two tokens ahead. Let us test what gradient that request supplies on a problem with a closed-form entropy floor.
+
+\subsection{Modular Addition with an Exact Entropy Floor}
+
+Let us make an addition table in which we keep the remainder on division by seven. For example, $5+4=9$ leaves remainder 2. Cover the second operand, leaving the 5 visible. What can you predict about the sum?
+\begin{center}
+\begin{tabular}{lrrrrrrr}\toprule
+Hidden operand &0&1&2&3&4&5&6\\
+Remainder &5&6&0&1&2&3&4\\\bottomrule
+\end{tabular}
+\end{center}
+If the hidden operand is chosen uniformly, every answer has the same probability. Changing the visible operand merely shifts the bottom row around. More formally, for a given $x$ and a proposed remainder $j$ there is exactly one possible $y$, namely the remainder of $j-x$ modulo seven.
+
+Draw $x$ and $y$ independently and uniformly from $\{0,\ldots,6\}$ and put $z=(x+y)\bmod 7$. Then $P(z=j\mid x)=1/7$. The least expected loss of a predictor that sees only $x$ is therefore $\log 7$. Once you uncover $y$ there is no uncertainty about $z$. A predictor that has learnt the addition table can approach zero loss.
+
+This gives us a check on an experiment with an auxiliary prediction. If the extra head regularly predicts the sum from the first operand alone on fresh independent problems with a loss well below $\log 7$, I would look at the data generator and at the positions visible to the head before crediting the network with an improvement in arithmetic.
+
+Concatenate six independent triples after a start marker. Encode the three positions by $1+x$, $8+y$ and $15+z$ so their roles are unambiguous. The ordinary next-token predictor has two uniform targets and one deterministic target per triple. Its infimum expected mean loss is
+\[
+ (2\log 7+0)/3=1.29727\text{ nats}.
+\]
+The code evaluates the loss on the sums separately. An error in learning the arithmetic would be less visible in the average over all eighteen targets.
+
+\subsection{Conditioned Versus Unconditioned Future Heads}
+
+Let $h_t$ be the state after reading token $u_t$. The ordinary head predicts $u_{t+1}$ from $h_t$. The second head predicts $u_{t+2}$ from a transformation of $[h_t;s_t]$. I use $s_t=0$ for one trial and the embedding of $u_{t+1}$ for another. The ordinary head never sees this additional input. In the example above, when $u_t$ gives $x$, the conditional head now receives $y$ and the second prediction has become learnable.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Latex,font=\small,
+cell/.style={draw=ink,rounded corners,minimum height=8mm,minimum width=19mm}]
+\node[cell] (x) at (0,0){$x$};
+\node[cell] (h) at (2.7,0){$h_t$};
+\node[cell,fill=teal!8] (y) at (5.8,0){Predict $y$};
+\node[cell] (s) at (2.7,-1.75){$0$ or $e_y$};
+\node[cell,fill=ochre!8] (g) at (5.8,-1.75){$g([h_t;s_t])$};
+\node[cell] (z) at (9,-1.75){Predict $z$};
+\draw[->] (x)--(h);\draw[->] (h)--(y);
+\draw[->] (h)--(g);\draw[->] (s)--(g);
+\draw[->] (g)--(z);
+\end{tikzpicture}
+\caption{The two predictions after the first operand. The side input is held fixed during differentiation. During evaluation I remove the lower branch and test the ordinary head after it has read both operands.}
+\end{figure}
+
+The training loss is the mean over the eighteen ordinary predictions plus $.3$ times the mean over seventeen additional predictions. I stop the auxiliary derivative at its side embedding and at the copy of the output matrix. Its derivative through $h_t$ still reaches the shared transformer and its input embeddings. In the following code \texttt{skip} denotes the zero input. The network uses two blocks of width 32, four query heads and two key and value groups. The auxiliary transformation is a bias-free projection from 64 to 32 followed by SiLU and RMS normalisation.
+
+\lstinputlisting[language=Python,firstline=29,lastline=42,caption={Auxiliary Two-Step Prediction Branch with Optional Next-Token Conditioning}]{code/horizons.py}
+
+For the three trials I initialise the full network with the same seed, even when I discard the auxiliary branch. A separate generator supplies the training triples. At each update all three runs for a seed receive the same sixteen rows. A third generator produces 512 test rows fixed throughout that seed's experiment. The small addition table is revisited often. This experiment measures how the network learns the rule on draws from that table. It does not test extrapolation to a new modulus.
+
+\subsection{Equal-FLOP Baseline Accounting and Paired Seed Results}
+
+How many extra updates could the ordinary model take with the work spent on the second prediction? Set $T=18$, $d=32$, $V=22$. In each main block the four attention projections have $2d(d+16)$ weights and the gated feedforward network has $3d\cdot64$, while the ordinary head uses $Vd$ weights. Using the $6N$ matrix count of Section~\ref{math:flops} plus attention pair operations across two blocks gives
+\[
+ W=6T\{2[2d(d+16)+3d\cdot64]+Vd\}
+    +12dT(T+1)=2{,}198{,}016.
+\]
+The auxiliary projection has $2d^2$ weights. The output matrix is detached, so the auxiliary branch needs its forward product and its derivative with respect to the input only. I charge the full derivative through the concatenated input of the first projection. The extra work is
+\[
+ A=(T-1)(12d^2+4Vd)=256{,}768.
+\]
+Thus $\lfloor300(W+A)/W\rfloor=335$ steps match the auxiliary run's total multiply-adds.
+
+Run \texttt{python3 code/horizons.py}. AdamW uses a learning rate of $0.004$, coefficients $(0.9,0.95)$ and weight decay $0.1$. Here are the test losses in nats on the sum positions of the ordinary head. The middle two columns use the extra objective for 300 steps. I retained six decimal places to let you compare the entries with the saved program output.
+
+\begin{center}
+\begin{tabular}{lrrrr}\toprule
+Seed & Ordinary 300 & Zero side & Given next & Ordinary 335\\\midrule
+0&.007716&.000958&.002016&.001481\\
+1&.023150&.001492&.005433&.022192\\
+2&.022474&.002834&.001085&.003114\\
+3&.018252&.014081&.003976&.025157\\
+4&.291169&.006822&.004747&.005791\\
+5&.056925&.013020&.023329&.038410\\
+6&.005681&.001206&.001068&.003451\\
+7&.006144&.004885&.010034&.002267\\\midrule
+Mean&.053939&.005662&.006461&.012733\\\bottomrule
+\end{tabular}
+\end{center}
+
+At update 100 the mean losses for the ordinary, zero-side and conditional runs were $.734519$, $1.045744$ and $1.007319$. Choosing a winner then would have favoured the ordinary model. At update 300 the conditional model has a lower loss in seven of eight pairs. Its mean difference from the ordinary model is $-.047478$, with a sample standard deviation of $.097231$ across the paired differences. Seed four alone contributes $(.004747-.291169)/8=-.035803$ to the mean difference.
+
+Against the 335-step baseline the mean difference is $-.006272$, with a sample standard deviation of $.010098$. The conditional model wins six pairs. Against the zero-side control it wins four and the mean difference is $+.000799$. In this small experiment the benefit at 300 steps cannot be confidently assigned to supplying the intervening token. The zero-side head has the same arithmetic and supplies another gradient even for the predictions for which the best distribution is uniform.
+
+\subsection{Large-Scale Transfer and Exact Speculative Rejection Sampling}
+
+DeepSeek-V3~\cite[Table~4]{ds} trains a sequential multi-token prediction module at $15.7\text{B}$ ($2.4\text{B}$ active, $1.33\text{T}$ tokens) and $228.7\text{B}$ ($20.9\text{B}$ active, $540\text{B}$ tokens), improving DROP F1 by $2.1$ points and MATH exact match by $1.9$ and $1.2$ points even when the auxiliary head is discarded at inference (and Xiaomi's MiMo~\cite{mimo} demonstrates that MTP pretraining coupled with synthetic reasoning mid-training directly raises the ceiling of subsequent verifiable-reward RL while supplying a native speculative draft head).
+
+Keeping the auxiliary head at serving time enables \emph{self-speculative decoding}: at each step the cheap auxiliary head proposes a draft token $v\sim p(\cdot\mid h)$ and a single batched forward pass of the main verifier evaluates $q(\cdot\mid h)$ in parallel. Why does speculative verification accelerate memory-bound decoding \emph{without altering the target distribution $q$ by a single bit}? Let us prove exact invariance (verified numerically in \texttt{code/frontier\_checks.py}):
+\begin{enumerate}
+\item Draw draft candidate $v\sim p$, and accept $v$ with probability $\alpha(v)=\min\bigl(1,\,q(v)/p(v)\bigr)$. The unconditional probability of directly accepting token $x$ is $p(x)\min\bigl(1,q(x)/p(x)\bigr)=\min\bigl(p(x),q(x)\bigr)$, and total acceptance mass across the vocabulary is
+ \[
+  \beta=\sum_{v=1}^V\min\bigl(p(v),q(v)\bigr)=1-\frac12\sum_{v=1}^V\bigl|p(v)-q(v)\bigr|=1-\operatorname{TV}(p,q),
+ \]
+ using $2\min(a,b)=a+b-|a-b|$.
+\item Whenever $v$ is rejected (an event of probability $1-\beta$), draw a replacement token $x$ from the residual distribution $r(x)=\max\bigl(0,q(x)-p(x)\bigr)/(1-\beta)$ (note that $\sum_x\max(0,q(x)-p(x)) = \sum_x\bigl(q(x)-\min(p(x),q(x))\bigr)=1-\beta$, so $r$ is a valid probability distribution whenever $\beta<1$).
+\item Combining direct acceptance and rejection-resampling yields exact marginal probability
+ \begin{align*}
+  P(\text{emit }x)
+  &=\min\bigl(p(x),q(x)\bigr)+(1-\beta)\frac{\max\bigl(0,q(x)-p(x)\bigr)}{1-\beta}\\
+  &=\min\bigl(p(x),q(x)\bigr)+\max\bigl(0,q(x)-p(x)\bigr)=q(x)
+ \end{align*}
+ for every $x\in\{1,\ldots,V\}$.
+\end{enumerate}
+Minimising total variation $\operatorname{TV}(p,q)$ directly maximises single-step acceptance rate $\beta$: training the auxiliary head with reverse/forward KL distillation against detached main-head logits $(p-q)$, as in Soft-MTP~\cite{frsoft}, shrinks teacher-forced TV from $0.260$ to $0.253$ and raises accepted draft length on mathematics prompts without requiring an external draft model.
+
+\section{Looped Transformers, Recurrent Depth and Survival Exit Gates}\label{block:looped}
+
+Mixture-of-Experts (Chapter~\ref{experts}) decouples stored weights from active compute along the \emph{width} axis by holding many expert matrices and evaluating a few per token. \textbf{Looped Language Models} (\emph{Looped Transformers} or \emph{recurrent-depth models}~\cite{univtrans,loopprog,huginn,ouro,closeloop}) decouple stored weights from active compute along the \emph{depth} axis: rather than stacking $72$ distinct blocks $B_1,\dots,B_{72}$ end to end, the network stores a compact shared block $B_\theta$ of $L$ layers ($24$ layers, $1.4\text{B}$ parameters in Ouro-1.4B~\cite{ouro} and Marchenko et al.~\cite{closeloop}) and applies $B_\theta$ recurrently $R$ times along depth before emitting a single next-token prediction.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\sffamily\footnotesize,
+ blk/.style={draw=teal,fill=teal!8,rounded corners=2pt,minimum height=.62cm,inner sep=4pt},
+ gate/.style={draw=ochre,fill=ochre!14,rounded corners=2pt,minimum height=.56cm,inner sep=3.5pt}]
+\node[blk] (emb) at (0,0) {$e = E[x]$};
+\node[blk] (mix) at (2.2,0) {$z_t$};
+\node[blk,minimum width=2.5cm] (core) at (4.9,0) {Shared $L$-Layer $B_\theta$};
+\node[blk] (norm) at (7.5,0) {RMS};
+\node[gate] (halt) at (9.6,0.65) {$\lambda_t = \sigma(w_g^\top \tilde h_t)$};
+\node[blk] (head) at (9.6,-0.65) {Shared Head $\mathcal L_t$};
+\draw[->] (emb)--(mix);
+\draw[->] (mix)--(core);
+\draw[->] (core)--(norm);
+\draw[->] (norm) |- (halt.west);
+\draw[->] (norm) |- (head.west);
+\draw[->,thick,forgePurple] (core.north) -- ++(0,0.68) -| node[pos=0.25,above]{recurrent state $h_{t-1}$ ($t=1\dots R$)} (mix.north);
+\draw[->,dashed,teal] (emb.south) -- ++(0,-0.68) -| node[pos=0.28,below]{optional anchor $w\,e + (1-w)h_{t-1}$} (mix.south);
+\end{tikzpicture}
+\caption{Weight-tied recurrent-depth execution across $R$ internal passes per token. Each pass updates activations $h_t = B_\theta(z_t)$ while sharing parameters $\theta$, final RMSNorm, survival halting projection $w_g$ and vocabulary readout.}\label{fig:looped}
+\end{figure}
+
+\subsection{Weight-Tied Recurrence, Block-Pass Accounting and Parameter Efficiency}
+
+Distinguish two nested loops whenever reading a looped-transformer training curve~\cite{tigaloop}. The \emph{inner loop} iterates hidden activations $h_t = B_\theta(z_t)$ across passes $t=1,\dots,R$ within one forward prediction (either looping the entire $L$-layer stack~\cite{ouro,closeloop}, or sandwiching a looped $L_{\mathrm{core}}$-layer recurrent core between an untied input prelude and output coda as in Huginn-0125~\cite{huginn}, where unrolled latent iterations parallel iterative diffusion-denoising samplers~\cite{recpar} and fixed-point equilibrium iterations~\cite{fpreason}). Parameters $\theta$ do not change during those $R$ passes; backpropagation through the unrolled depth sums $\sum_{t=1}^R \partial\mathcal L/\partial\theta^{(t)}$, after which the \emph{outer loop} takes one optimiser step.
+
+Measuring convergence purely against outer optimiser step index creates a common accounting illusion. In TiGa's~\cite{tigaloop} controlled three-seed study on $260$ bijective symbol mappings, increasing loop depth from $R=1$ to $R\in\{2,4,8\}$ lowered the optimiser updates needed to reach perfect projected assignment from $70$ to $50$, yet multiplied total block evaluations ($R\times\text{updates}$) from $70$ up to $400$ to $480$: at an equal budget of $80$ block passes, the $R=1$ baseline solved $260/260$ items while the $R=8$ branch (having completed only $10$ weight updates) solved $37.0/260$.
+
+At billion-parameter language scale, controlled comparisons on identical corpora and two-stage token budgets ($310\text{B}$ tokens) by Marchenko et al.~\cite{closeloop} separate where weight-tied depth wins from where untied parameters still dominate~\cite{latentthought,nofreeloop,omegaloop}:
+\begin{itemize}
+\item \textbf{Equal Stored Parameters ($1.4\text{B}$ Looped vs.\ $1.4\text{B}$ Untied $24$-Layer Dense).} Evaluating $R=4$ recurrent passes outperforms the parameter-matched $24$-layer dense twin across all $12$ evaluated benchmarks, with dramatic gains on multi-hop compositional tasks ($+22.0$ DROP F1, $+16.6$ CRUXEval-I, $+14.2$ GSM8K and $+9.7$ MATH~\cite{closeloop}), confirming Saunshi et al.'s~\cite{latentthought} thesis that algorithmic and multi-hop reasoning demand sequential circuit depth far more than unique storage capacity.
+\item \textbf{Equal Inference FLOPs ($1.4\text{B}$ Looped at $R=3$ vs.\ $3.9\text{B}$ Untied $72$-Layer Dense).} Both models execute $72$ transformer blocks ($7.60\text{ GFLOP/token}$ plus identical attention operations). Storing only $37\%$ of the dense twin's weights ($2.67\text{ GiB}$ vs.\ $7.27\text{ GiB}$ in BF16), the $3$-pass looped model matches the $3.9\text{B}$ dense model within roughly one point on GSM8K, MATH, MATH-500 and DROP, while trailing by $1$ to $9$ points on factual and commonsense recall (MMLU, HellaSwag) where extra untied matrices store long-tail world knowledge~\cite{closeloop}. Note the training-compute price: supervising all $R=4$ exits costs $4\times$ the training FLOPs per token of the $1.4\text{B}$ twin and $1.4\times$ the training FLOPs of the $3.9\text{B}$ twin ($32.0$ vs.\ $22.8\text{ GFLOP/token}$~\cite{closeloop,nofreeloop}). Recurrence buys \emph{parameter and HBM-weight efficiency}, whereas an unlooped wider or deeper model remains cheaper to pretrain per target loss whenever deployment HBM is unconstrained.
+\end{itemize}
+
+\subsection{Normalisation Collapse Versus Survival Exit-Gate Collapse}\label{loop:collapse}
+
+Early large-scale looped runs required fragile five-stage schedules over $7.7\text{T}$ tokens (Ouro~\cite{ouro}) or suffered representation collapse where hidden states became identical across tokens (Huginn~\cite{huginn}). Marchenko et al.~\cite{closeloop} isolate two distinct, silent collapse mechanisms that turn a deep looped model into a shallow or single-pass network while scalar training loss appears smooth:
+\begin{enumerate}
+\item \textbf{Post-Norm and Sandwich-Norm Vanishing Gradient Across Shared Depth.} Recall from Section~12.1.1 that Post-LN attenuates the direct skip path across $L$ blocks. When a $24$-layer block is traversed $R=4$ times, both Post-LN and residual-normalising Sandwich-LN~\cite{huginn} stall permanently near loss $7.40$ within $1{,}000$ steps across batch sizes and $10\text{K}$-step warmups~\cite{closeloop}: logging per-layer parameter gradients at pass $2$ reveals that layers $0$ through $22$ receive gradients \textbf{$5$ to $16$ orders of magnitude smaller} than layer $23$, reducing a $24$-layer recurrent core to one trainable layer. By contrast, unnormalised-residual Pre-LN layouts (standard Pre-LN, parameter-free \texttt{MagicNorm}~\cite{hrmtext}, and \texttt{Ouro-norm} applying RMSNorm to both the input and output of every sublayer before adding to the unnormalised stream~\cite{ouro}) keep layer-$0$-to-$23$ gradient norms within $8\times$ and converge to $1.98$ to $2.07$ nats, \emph{provided} an explicit final RMSNorm $\tilde h_t = R_{\mathrm{final}}(h_t)$ precedes the shared LM head and exit gate (removing $R_{\mathrm{final}}$ triggered $5$ to $11$ spikes and inflated peak gradient norm from $15.7$ to $5.2\times 10^7$~\cite{closeloop}).
+\item \textbf{Survival Exit-Gate Collapse and the Closed-Form Gibbs Floor.} Following Adaptive Computation Time~\cite{actgraves} and Ouro~\cite{ouro}, a shared linear gate scores each pass $t\in\{1,\dots,R-1\}$ with conditional halt probability $\lambda_t = \sigma(w_g^\top \tilde h_t)$, defining a discrete survival distribution over exits (Figure~\ref{fig:looped}):
+\begin{equation}
+ p_t = \lambda_t\prod_{s=1}^{t-1}(1-\lambda_s)\quad (1\le t < R),
+ \qquad
+ p_R = \prod_{s=1}^{R-1}(1-\lambda_s),\label{loop:survival}
+\end{equation}
+which telescopes identically to $\sum_{t=1}^R p_t = 1$ for all $\lambda_s\in[0,1]$. Training minimises expected cross-entropy regularised by Shannon entropy $H(p) = -\sum_{t=1}^R p_t\log p_t$ (equivalently KL divergence to the uniform prior $U_R = (1/R,\dots,1/R)$ since $-H(p) = D_{\mathrm{KL}}(p\,\|\,U_R) - \log R$):
+\begin{equation}
+ \mathcal L_{\mathrm{loop}} = \sum_{t=1}^R p_t\mathcal L_t - \beta H(p).\label{loop:elbo}
+\end{equation}
+Why does equation~\eqref{loop:elbo} silently collapse to single-pass dense training ($p_1 \to 1.0$) early in runs without warmup? Differentiate equation~\eqref{loop:elbo} over the simplex $\Delta^{R-1}$ at fixed step losses $(\mathcal L_1,\dots,\mathcal L_R)$: setting $\mathcal L_t + \beta(1 + \log p_t) + \mu = 0$ yields the unique closed-form Gibbs equilibrium (verified to $<10^{-5}$ against survival-logit optimisation in \texttt{code/frontier\_checks.py}):
+\[
+ p_t^*(\beta) = \frac{\exp(-\mathcal L_t/\beta)}{\sum_{s=1}^R \exp(-\mathcal L_s/\beta)}.
+\]
+Before deeper iterations learn refinement, $\mathcal L_2,\dots,\mathcal L_R$ sit slightly above $\mathcal L_1$: suppose at $R=4$ that $\mathcal L_1 = 2.40$ and $\mathcal L_2=\mathcal L_3=\mathcal L_4 = 2.65$ (a $+0.25$-nat initial lag). At $\beta = 0.05$ (Ouro's post-Stage-1 weight), $e^{-0.25/0.05} = e^{-5} \approx 0.00674$, driving $p_1^*(0.05) = 1/(1 + 3e^{-5}) \approx 0.980$: $98\%$ of exit weight collapses onto pass $1$, starving passes $2\dots 4$ of gradient permanently while scalar LM loss ($2.38$ vs.\ $2.36$ nats) hides the collapse completely~\cite{closeloop}. Raising $\beta = 0.15$ yields $e^{-0.25/0.15} = e^{-5/3}\approx 0.189$ and $p_1^*(0.15) \approx 0.638$, keeping $36.2\%$ of exit supervision alive on deeper passes so they rapidly surpass pass $1$. Combining a $1{,}000$-step linear LR warmup with $\beta = 0.15$ and fixed depth $R=4$ (since passes $5\dots 8$ at $R=8$ lower loss by $\le 0.01$ nats while inviting spikes) replaces Ouro's five-stage $7.7\text{T}$-token curriculum with a clean two-stage pipeline ($210\text{B}$ pretraining plus $100\text{B}$ response-masked reasoning mid-training, $3\%$ of Ouro's FLOPs), remaining rock-solid out to $1.48\text{T}$ tokens in OrbitLM-1.86B with stationary exit weights $(0.15, 0.25, 0.30, 0.30)$~\cite{closeloop}.
+\end{enumerate}
+
+\subsection{Dense-to-Loop Upcycling via Scalar Embedding Anchors and Exit Smoothing}
+
+Repeating pretraining from scratch is unnecessary when converting an existing dense checkpoint (such as $36\text{T}$-token Qwen3-1.7B-Base) into a looped decoder over $60\text{B}$ continued-training tokens ($0.5\%$ of base pretraining FLOPs~\cite{closeloop}). Feeding a pretrained decoder's top-layer output $h_{t-1}$ directly back into layer $1$ fails because $h_{t-1}$ lies off the input token-embedding manifold, leaving passes $2$ and $3$ persistently $+0.01$ to $+0.02$ nats \emph{worse} than pass $1$~\cite{closeloop,nofreeloop}; conversely, concatenating $[e; h_{t-1}]$ through a learned $2d\to d$ matrix~\cite{univtrans,huginn} degrades from-scratch loss by $+0.12$ nats and causes conversion gates to abandon middle steps.
+
+Marchenko et al.~\cite{closeloop} achieve reliable dense-to-loop conversion with \emph{zero step-specific adapters} (matching $105\text{M}$-parameter rank-32 stepwise LoRA banks~\cite{relaxedrec} within benchmark noise) through two minimal modifications:
+\begin{enumerate}
+\item \textbf{Single-Scalar Token-Embedding Anchor.} Re-enter the shared stack at pass $t > 1$ via the convex combination
+\[
+ z_t = w\,e + (1-w)h_{t-1},\qquad w = \sigma(a),
+\]
+initialising the single shared scalar at $a_0 = 4.6$ ($w_0 \approx 0.990$, paired with an untied shared readout head initialised from $E$). Starting near $w_0 = 0.99$ keeps passes $2$ and $3$ safely on the pretrained layer-$1$ embedding manifold at step zero while gradient descent gradually opens $(1-w)$ to carry multi-hop latent refinements ($-0.02$ nats below pass $1$, lifting curated-mixture GSM8K by $+4.3$ points and MMLU-Pro by $+3.8$ points over identically continued dense Qwen3-1.7B-Base~\cite{closeloop}). Compare layer-local gated loop upcycling in \texttt{UpLoop}~\cite{uploop} (looping individual layers locally to preserve depth feature hierarchy) and post-training middle-layer gated loops in $9\text{B}$ and $27\text{B}$ hybrid Mamba-attention models ($+4.8$ math/science points at matched $1{,}024$ thinking tokens~\cite{hybridloop}).
+\item \textbf{Epsilon-Smoothed Exit Supervision.} Whenever $p_m$ dips transiently near zero during conversion, pure $\sum_t p_t\mathcal L_t$ starves pass $m$ until $\mathcal L_m$ explodes past $10$ nats. Smoothing only the LM supervision weights (leaving gate entropy regularisation and test-time exits untouched),
+\[
+ \mathcal L_{\mathrm{LM}}^{\mathrm{smooth}} = (1-\varepsilon)\sum_{t=1}^R p_t\mathcal L_t + \frac{\varepsilon}{R}\sum_{t=1}^R \mathcal L_t,
+\]
+at $\varepsilon = 0.05$ guarantees every pass at least $\varepsilon/R$ ($0.0167$ at $R=3$, verified in \texttt{code/frontier\_checks.py}) direct task-gradient weight throughout adaptation~\cite{closeloop}.
+\end{enumerate}
+
+\subsection{Token-Adaptive Recursion, Looped MoEs, Overthinking and the Depth Tax}
+
+Four active research frontiers govern how recurrence composes with sparsity, test-time scaling and multilingual tokenisation:
+\begin{itemize}
+\item \textbf{Dynamic Token-Level Recursion (\texttt{MoR}) and Correctness Curricula.} Rather than running all $R$ passes on easy punctuation and determiners, \emph{Mixture-of-Recursions} (\texttt{MoR}~\cite{mixrec}) assigns per-token recursion depths via lightweight routers and restricts quadratic self-attention and KV caching at pass $t$ strictly to surviving active tokens. Because deeper passes can corrupt easy predictions already solved at pass $1$ (\emph{latent overthinking} in \texttt{Think-at-Hard}~\cite{thinkhard}), routing gradients exclusively to the first correct pass $d_j = \min\{t : \arg\max_v q_t(v\mid x_{\le j}) = x_{j+1}\}$ under a progressive $1\to 2\to\dots\to R$ depth curriculum prevents intermediate-step starvation~\cite{closeloop}.
+\item \textbf{Test-Time Extrapolation Limits and Spectral Overthinking.} Never assume that evaluating $R_{\mathrm{test}} > R_{\mathrm{train}}$ loops monotonically improves reasoning. TiGa~\cite{tigaloop} recorded accuracy dropping from $64/260$ at $2$ to $4$ inference loops to $53/260$ at $8$ loops on a $2$-loop checkpoint, and Xiao and Li~\cite{loopoverthink} prove a statistical cause distinct from dynamical instability: multi-loop training induces \emph{spectral sharpening} across repeated operator powers, breaking benign overfitting on noisy data-covariance tails and causing test-time overthinking past $R_{\mathrm{train}}$ even when hidden norms stay bounded.
+\item \textbf{Orthogonal Sparsity via Looped Mixture-of-Experts (\texttt{Loopie} and \texttt{SMELT}).} Combining width sparsity (MoE) with depth reuse multiplies stored-to-active parameter savings across both axes: \texttt{Loopie}~\cite{loopies} scales looped MoEs to $20\text{B}$-total ($2\text{B}$-active) parameters, and Wang et al.\ (\texttt{SMELT}~\cite{smelt}) establish compute-, parameter- and KV-cache-matched scaling laws demonstrating that looping the \emph{middle half} of MoE blocks twice consistently outperforms unlooped MoE baselines at matched active FLOPs and cache footprint.
+\item \textbf{The Multilingual Depth Tax.} Connecting directly back to tokenisation fertility in Part~III, Chollangi et al.~\cite{depthtax} audit Ouro-1.4B, Ouro-2.6B and Huginn-0125 across $29$ languages and six resource tiers, showing that English-tuned exit thresholds impose an uneven \emph{depth tax} across non-Latin and low-resource scripts: always evaluate per-language mean exit depth $\mathbb E[t\mid\text{lang}]$ alongside bits-per-byte loss before deploying adaptive halting globally.
+\end{itemize}

@@ -1,0 +1,344 @@
+\chapter{The Transformer Decoder Block, Stability Mechanics and Multi-Token Heads}\label{block}
+Consider a guide with two nearly identical diagrams. The number under one of them depends on which edition you are reading. To recover it, a model might first associate the number with its drawing, then associate the drawing with the section heading and use the edition in the header to choose between the two drawings. In the single-layer head of Chapter~\ref{head}, the key of a drawing depends only on its own input vector; stacking a second block lets the network construct keys from representations that already combine earlier positions.
+
+\section{Multi-Head Projections, Pre-Normalisation and Gated Feedforward Layers}
+In Chapter~\ref{head} we formed a weighted average of the available values. A difficulty arises when the information we want is in different places. Suppose the heading carries the edition and the caption carries the bus number. If the head puts almost its entire weight on the caption, how much of the heading will reach the answer?
+
+You can let the model form a separate average for each purpose. For example, take a row of width four and use the first pair of query coordinates to form one row of attention weights. Use the remaining pair to form another. The first average may put most of its weight on the heading and the other on the caption. If the averages are $(2,1)$ and $(-1,3)$, placing them side by side gives $(2,1,-1,3)$. A subsequent column of weights $(1,0,-1,0)^\top$ would return $2-(-1)=3$. The program learns the columns as well as the averages. I have assigned purposes to the heads to explain the calculation. The training rule gives no head a designated job.
+
+This is \emph{multi-head attention}. For an input array $X$ with one row of width $d$ per position, form $h$ queries of width $a=d/h$ at each position. Each query has its own softmax over the permitted positions. In the block below each head returns $a$ coordinates. Concatenate the results and right multiply by a $d$ by $d$ matrix. The result now has exactly the shape of $X$, so we can add it back to $X$. The array carried from one such addition to the next is called the \emph{residual stream}.
+
+The block I use for the parameter counts has the following form. A subscript on $R$ distinguishes two independently learned normalizations.
+\begin{align}
+ Y &= X+\operatorname{Attention}(R_1(X)),\\
+ Z &= Y+F(R_2(Y)).\label{ff}
+\end{align}
+The attention operation here includes the output projection. Each function $R$ acts on a row $x$ by
+\[
+ R(x)_i=\gamma_i x_i\left(\epsilon+\frac1d\sum_{j=1}^d x_j^2\right)^{-1/2}.
+\]
+With $x=(3,4)$ the average of the squares is $25/2$. Its square root is $5/\sqrt{2}$. For the moment put both $\gamma_i$ equal to one and $\epsilon=0$. Dividing each coordinate by $5/\sqrt{2}$ gives a row whose mean square is one. Try the calculation with $(30,40)$. The branch that reads the normalised row sees exactly the same numbers. The addition to $X$ still distinguishes the original rows.
+
+This is RMS normalisation~\cite{rms}. For $\epsilon=0$ and a non-zero row, multiplying the row by any positive scalar leaves the normalised output unchanged, while a small positive $\epsilon$ (typically $10^{-6}$ or $10^{-5}$) bounds the reciprocal for a near-zero row.
+
+\subsection{Pre-LN Versus Post-LN Gradient Propagation and Residual Growth}
+
+Why place normalisation \emph{inside} each residual branch ($y=x+f(R(x))$, called Pre-LN) rather than across the sum ($y=R(x+f(x))$, called Post-LN as in the 2017 Transformer~\cite{att})? Xiong et al.~\cite{preln} analysed both arrangements at initialisation:
+\begin{itemize}
+\item In \textbf{Post-LN}, adding a branch output $f(x_\ell)$ of variance $\sigma_F^2$ to a unit-variance stream $x_\ell$ produces variance $1+\sigma_F^2$, which $R$ immediately rescales by $(1+\sigma_F^2)^{-1/2}$. Across $L$ blocks, the direct skip path from layer~1 to layer~$L$ is attenuated by $(1+\sigma_F^2)^{-L/2}$, causing bottom-layer gradients to vanish exponentially with depth unless protected by a delicate learning-rate warmup.
+\item In \textbf{Pre-LN}, differentiating $x_L=x_0+\sum_{\ell=0}^{L-1}f_\ell(R_\ell(x_\ell))$ with respect to $x_0$ yields
+ \[
+  \frac{\partial x_L}{\partial x_0}=I+\sum_{\ell=0}^{L-1}\frac{\partial f_\ell(R_\ell(x_\ell))}{\partial x_0},
+ \]
+ preserving an unattenuated identity highway from the loss directly to every block at step zero. Its converse trade-off is forward variance growth: if $L$ independent zero-mean residual increments of variance $\sigma^2$ accumulate along the stream, $\operatorname{Var}(x_L)=\operatorname{Var}(x_0)+L\sigma^2$ grows linearly with depth, making late blocks effectively act as small perturbations on an inflated stream. Initialising each residual output projection ($W_O$ and $W_d$) with standard deviation scaled by $1/\sqrt{2L}$~\cite{gpttwo}, or placing normalisation immediately after each branch output before residual addition as in OLMo~2~\cite{olmo2}, keeps residual variance bounded across sixty or more blocks.
+\end{itemize}
+
+\subsection{The Frontier Stability Triad: Z-Loss, Embedding Weight Decay and QK-Norm}\label{block:stability}
+
+At multi-trillion-token horizons in BF16 or FP8 arithmetic, standard Pre-LN decoders still suffer late-run loss spikes unless three coupled numerical instabilities are closed~\cite{palm,spikeno,olmo2,smolplay}:
+\begin{enumerate}
+\item \textbf{Output Logit Drift and Z-Loss.} Adding any scalar $c$ to every output logit $u_v$ leaves $\operatorname{softmax}(u)_v$ unchanged. Under finite-precision updates, the log-partition function $\log Z=\log\sum_{v=1}^V e^{u_v}$ can drift upward until $\exp(u_v)$ overflows BF16 or subtractive cancellation in $u_y-\log Z$ zeroes tiny gradient differences. Following PaLM~\cite{palm}, adding a gentle auxiliary penalty
+ \[
+  \ell_{\mathrm{z}}(u)=\lambda_{\mathrm{z}}(\log Z)^2,\qquad \lambda_{\mathrm{z}}\in[10^{-5},10^{-4}],
+ \]
+ contributes gradient $\partial\ell_{\mathrm{z}}/\partial u_v = 2\lambda_{\mathrm{z}}(\log Z)\,p_v$, pulling $\log Z$ smoothly towards zero whenever logits inflate while vanishing identically once $\log Z=0$.
+\item \textbf{Excluding Token Embeddings from Weight Decay.} Section~\ref{math:vjp} proved that the backward Jacobian of Layer~1's input RMSNorm scales inversely with input norm, $\|\partial R_1(x)/\partial x\|_{\mathrm{op}}\propto 1/\|x\|_2$ (verified numerically in \texttt{code/frontier\_checks.py}). Applying standard AdamW weight decay ($\lambda=0.1$) to the token embedding matrix $E$ steadily shrinks $\|E[x_t]\|_2$ over hundreds of thousands of steps; forward activations after $R_1$ look unchanged, yet early-layer gradient norms climb tenfold until a single noisy microbatch triggers a catastrophic spike. Setting weight decay to zero on embeddings (as well as 1D RMSNorm gains), as in OLMo~2~\cite{olmo2} and SmolLM3~\cite{smollm3,smolplay}, removes this time bomb without sacrificing regularisation on interior matrices.
+\item \textbf{Query-Key Normalisation (QK-Norm) and Its Long-Context Trade-Off.} Applying per-head RMSNorm to queries and keys before their dot product, $\tilde q=R_q(q)$ and $\tilde k=R_k(k)$, bounds every attention score by Cauchy-Schwarz: $|\tilde q^\top\tilde k/\sqrt a|\le\sqrt a\,\|\gamma_q\|_\infty\|\gamma_k\|_\infty$. Bounding pre-softmax scores prevents attention-entropy collapse (where one key captures weight $1.0$ and saturates BF16 exponents)~\cite{spikeno,olmo2,gem3}. Notice, however, an empirical trade-off highlighted during long-context extension~\cite{smolplay}: when extending context from $4\text{K}$ to $64\text{K}$ or $128\text{K}$, retrieving one exact needle among $10^5$ distractors \emph{requires} logits able to grow logarithmically with context length ($\log T$) so the target key overcomes $T$ small exponential terms in the denominator. Strict unit-norm QK clamping without learnable high-magnitude gains $\gamma_q,\gamma_k$ or $\log T$ temperature scaling can dilute needle retrieval at $128\text{K}$, which is why SmolLM3 achieved stable 11T-token training using embedding-decay exclusion and clean data filtering without QK-norm~\cite{smolplay}.
+\end{enumerate}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\sffamily\small,box/.style={draw=teal,rounded corners,fill=teal!5,minimum height=.76cm}]
+\foreach \i/\lab in {0/$X$,5/$Y$,10/$Z$}{\node at (\i,-.48){\lab};}
+\foreach \i/\name in {0/Attention,5/Feedforward}{
+\draw[->,thick,ink] (\i,0)--++(4.66,0);
+\node[draw=ochre,circle,inner sep=2pt] at (\i+5,0) {$+$};
+\node[box] at (\i+1.45,1.42) {RMS};
+\node[box,minimum width=2.2cm] at (\i+3.57,1.42) {\name};
+\draw[->] (\i+.55,0)|-(\i+.92,1.42);
+\draw[->] (\i+1.97,1.42)--(\i+2.44,1.42);
+\draw[->] (\i+4.69,1.42)-|(\i+5,.32);}
+\end{tikzpicture}
+\caption{A Pre-Normalised Block. The feedforward branch takes the result of the first addition. Computing the two upper branches in parallel would implement a different block.}
+\end{figure}
+
+The feedforward function I use is SwiGLU \cite{swig},
+\[
+ F(x)=\big[\operatorname{SiLU}(xW_g)\odot (xW_u)\big]W_d,
+ \qquad \operatorname{SiLU}(s)=s/(1+e^{-s}).
+\]
+Both $W_g$ and $W_u$ have shape $d$ by $f$, the product $\odot$ is coordinatewise and $W_d$ has shape $f$ by $d$. Each of the $f$ coordinates contributes a scalar multiple of a row of $W_d$. The scalar depends on two different projections of $x$. This operation mixes coordinates at a single position. Only the attention operation mixes positions in this block.
+
+A two-matrix feedforward layer of intermediate width $4d$ has $8d^2$ weights. Keeping that budget gives $3df=8d^2$, or $f=8d/3$. If you simply retain $4d$ when switching functions, you have increased feedforward capacity by half. Round $f$ to a convenient matrix dimension and report the resulting count in an ablation.
+
+\section{The Cost of Sharing Keys}
+In grouped-query attention \cite{gqa} there are $g$ sets of keys and values for $h$ queries, where $g$ divides $h$. Query $j$, numbered from zero, reads set $\lfloor jg/h\rfloor$. Each query still forms a distinct attention distribution. For a sequence of $T$ positions the projections produce $Td$ query elements and $Tga$ elements each of keys and values. Thus the projections, including the output, require
+\[
+ d^2+2dga+d^2=2d(d+ga)
+\]
+weights. The cases $g=1$ and $g=h$ give multi-query and ordinary multi-head attention respectively.
+
+Let us count the key and value elements retained during generation for $L=32$, $T=8192$, $d=4096$ and $a=128$. With one sequence, two bytes per element and $g=8$, the cache occupies
+\[
+ 2\cdot 2\cdot 32\cdot8192\cdot8\cdot128=2^{30}\ \text{bytes}.
+\]
+With $g=32$ it occupies four GiB. You save that memory only if the implementation stores a shared key once. Expanding the groups into a contiguous tensor before writing the cache defeats the purpose. In training you also need the products with all $h$ queries. Reducing $g$ by four does not divide the cost of those products by four.
+
+\section{Tied Versus Untied Vocabulary Tables}
+The input lookup reads a row of a $V\times d$ matrix, whose transpose can also serve as the output logit projection $W_{\text{out}}=E^\top$. Differentiation then sums sparse row updates from the input lookup with dense updates $(p-e_y)z^\top$ across all $V$ vocabulary rows at every target position.
+
+At $V=128{,}000$ and $d=2048$, an untied output table adds $262\text{M}$ parameters: in sub-4B dense models (such as SmolLM3~3B~\cite{smollm3} and Llama~3.2~1B/3B) tying $W_{\text{out}}=E^\top$ preserves parameter budget for deeper transformer blocks, whereas above 7B parameters and in pipeline-parallel clusters most frontier designs untie the two tables so input semantic similarity need not match output unigram log-frequency geometry and pipeline stage~0 avoids an inter-stage all-reduce of vocabulary gradients with the final stage.
+
+\section{Multi-Token Prediction Overview}
+After reading the word in the margin of our log, the ordinary head is asked for the row label. Can we train the same representation to supply the answer that follows the label? Give it another output matrix. This \emph{auxiliary head} predicts $x_{t+2}$ at the position where the ordinary head predicts $x_{t+1}$.
+
+What should it predict if I withhold the intervening word? For a prefix $h$ and a proposed answer $y$, group the possible continuations by that word, $v$. The chain rule gives
+\[
+ p(x_{t+2}=y\mid h)=\sum_v p(x_{t+1}=v\mid h)
+                      p(x_{t+2}=y\mid h,x_{t+1}=v).
+\]
+This operation of summing out the missing observation is called \emph{marginalisation}. There is no requirement that the extra head compute the sum explicitly. It is the distribution we ask it to learn.
+
+Let the cue be \emph{left}. The missing row label is A or B with probability $1/2$ each. Both conditional probabilities for the answer \emph{left} are one, so the sum is $1/2+1/2=1$. The model can be certain of the word beyond the one it cannot predict. If the label instead told us whether to read the drawing from the front or the back, the terms could disagree.
+
+You can give the auxiliary head the true intervening word during training. This changes its target distribution to a conditional one. Be careful where you insert the word. If the path to the ordinary prediction can also read it, you have supplied the answer to the ordinary head. In Section~\ref{fr:horizons} we shall compare these choices on a problem in which the missing word determines whether the prediction is possible.
+
+DeepSeek-V3~\cite{ds} includes sequential multi-token prediction modules during pretraining. When evaluating auxiliary heads, log the primary next-token loss separately, mask auxiliary targets that straddle document boundaries at each lookahead offset, and charge the auxiliary projections to the training FLOP ledger. Let us test this mechanism on a controlled modular-addition task and prove how auxiliary proposals enable lossless speculative decoding.
+
+\input{chapters/horizons}
+
+\chapter{Positional Encodings, Long-Context Extension and Linear State Models}\label{long}
+Take the last row of a causal attention matrix and interchange two earlier key and value pairs. If the pairs carry no position information, the sum in that row stays unchanged. A causal stack can acquire order information from the different prefixes visible in earlier layers. You can also specify a positional dependence directly in every score.
+
+For example, let the old positions have scores $\log 3$ and 0, with scalar values 8 and 4. The contribution of this pair, if these are the only permitted positions, is $(3\cdot8+4)/4=7$. Interchanging the pairs changes the numerator to $4+3\cdot8$. Interchanging only the values would have given $5$. It matters that a key travels with its value.
+
+In an instruction such as \emph{change from bus 36 to bus 38}, the order of the numbers tells us which bus to get off and which one to board. One way to make order available to a head is to change the comparison of a query with a key according to how far apart they occur. I would also like to move the whole instruction down a page without changing the comparison. Rotating pairs of coordinates has this property.
+
+\section{Rotary Positional Embeddings, ABF Scaling and Hybrid NoPE (RNoPE)}
+Partition each query and key vector of even width $a$ into $a/2$ two-dimensional coordinate pairs (equivalently $a/2$ complex numbers $q^{(j)}\in\mathbb C$). For pair $j$ with angular frequency $\omega_j=b^{-2j/a}$ ($0\le j<a/2$, standard base $b=10{,}000$), define the planar rotation at token index $i$ by
+\[
+ R_i(\omega_j)=\begin{pmatrix}\cos i\omega_j&-\sin i\omega_j\\
+ \sin i\omega_j&\cos i\omega_j\end{pmatrix}.
+\]
+Because $R_i^\top R_k = R_{k-i}$ (in complex form, $\operatorname{Re}\bigl((e^{\mathrm{i}i\omega_j}q^{(j)})^*(e^{\mathrm{i}k\omega_j}k^{(j)})\bigr)=\operatorname{Re}\bigl((q^{(j)})^*k^{(j)}e^{\mathrm{i}(k-i)\omega_j}\bigr)$), the rotated inner product depends purely on relative token displacement $k-i$~\cite{rope}, while remaining compatible with KV caching because $R_k$ is applied to $k_k$ once before writing the cache.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,scale=1.1]
+\foreach \x/\a/\b/\lab in {0/10/65/0,5/85/140/75}{
+\begin{scope}[shift={(\x,0)}]
+\draw[black!25] (0,0) circle (1.5);
+\draw[->,black!35] (-1.7,0)--(1.8,0);
+\draw[->,very thick,teal] (0,0)--(\a:1.5) node[pos=1.14] {$q$};
+\draw[->,very thick,ochre] (0,0)--(\b:1.5) node[pos=1.14] {$k$};
+\draw[->] (\a:.64) arc (\a:\b:.64);
+\node[font=\small\sffamily] at (0,-1.9){Common rotation $\lab^\circ$};
+\end{scope}}
+\end{tikzpicture}
+\caption{Planar Rotation Invariance in Rotary Positional Embeddings. Applying a common offset rotates both vectors identically and preserves their $55^\circ$ relative angle.}
+\end{figure}
+
+Wavelengths $\lambda_j=2\pi/\omega_j=2\pi b^{2j/a}$ span from $2\pi\approx 6.28$ tokens at $j=0$ up to $2\pi b$ tokens ($\approx 62{,}832$ at $b=10{,}000$) as $j\to a/2$. Extending context beyond the pretraining window $T_0$ without adapting $\omega_j$ exposes slow channels to relative phase angles $(k-i)\omega_j$ never seen during training, causing perplexity explosions. Three complementary remedies dominate modern long-context pretraining:
+\begin{enumerate}
+\item \textbf{Adjusted Base Frequency (RoPE ABF) and YaRN.} Uniform linear position interpolation~\cite{long} divides all $\omega_j$ by extension ratio $s=T_{\text{new}}/T_0$, preserving global range at the cost of crowding adjacent local tokens fourfold closer in high-frequency channels. Increasing the rotary base $b$ itself (\emph{RoPE ABF}~\cite{abf}, for example stepping $b$ from $10{,}000$ or $50{,}000$ at $4\text{K}$ up to $1\text{M}$ to $5\text{M}$ during $32\text{K}\to 64\text{K}\to 128\text{K}$ mid-training~\cite{llama,olmo2,smollm3}), or applying YaRN's~\cite{yarn} wavelength-selective ramp (leaving short wavelengths $\lambda_j\ll T_0$ unscaled, interpolating long wavelengths $\lambda_j\ge T_0$, and multiplying logits by attention-temperature factor $\sqrt{1+0.1\log s}$), preserves local token discrimination while opening long-range channels.
+\item \textbf{NoPE and Interleaved RoPE-NoPE (RNoPE).} Kazemnejad et al.~\cite{nope} observed that a multi-layer causal decoder with \emph{no explicit positional encoding} (NoPE) still infers absolute and relative positions because causal masking exposes row $i$ to $i+1$ tokens: Layer~1 can write a monotonic position-dependent norm into one subspace (for instance, attending uniformly to BOS token~0 yields weight $1/(i+1)$ at position $i$), from which Layer~2 reconstructs order. Pure NoPE underperforms RoPE at short context, yet \emph{RNoPE}~\cite{rnope}, alternating three RoPE layers with one NoPE full-attention layer (a $3{:}1$ schedule adopted in SmolLM3~\cite{smollm3,smolplay} and Llama~4~\cite{llama4}, closely related to Gemma~3's~\cite{gem3} $5{:}1$ local-RoPE to global-attention ratio), combines sharp RoPE local indexing with position-agnostic global semantic retrieval that generalises past the training length without rotary phase wrap-around.
+\item \textbf{Sequential Context-Extension Mid-Training.} Rather than paying quadratic $64\text{K}$ attention FLOPs across $10\text{T}$ tokens from step zero, frontier runs train $90\%+$ of tokens at $4\text{K}$ or $8\text{K}$, then extend sequentially ($4\text{K}\to 32\text{K}\to 64\text{K}\to 128\text{K}$) for $50\text{B}$ to $100\text{B}$ tokens per stage using an upsampled mixture of long books, repositories and reasoning traces, launching a fresh learning-rate schedule or controlled decay stage at each jump~\cite{abf,smolplay}.
+\end{enumerate}
+
+Always run two sanity checks on a rotary kernel: first add $+10{,}000$ to every position index on an $800$-token sequence without inserting tokens (pure RoPE logits must remain invariant up to BF16 rounding); second physically insert $10{,}000$ distractor tokens between needle and query to measure true softmax competition.
+
+\section{Sliding Windows, Chunked Attention and Attention Sinks}
+
+Restricting most layers to local context slashes KV-cache memory and quadratic prefill FLOPs:
+\begin{itemize}
+\item \textbf{Sliding Window Versus Chunked and Dual Chunk Attention.} A sliding window of width $w$ (popularised with a fixed-$w$ rolling-buffer KV cache in Mistral~7B~\cite{mistral7b} and interleaved with global attention layers in Gemma~2/3~\cite{gem,gem3} and Yi-Lightning~\cite{yilightning}) lets query $i$ attend to $\{ \max(0,i-w+1),\ldots,i \}$, visiting $wT-w(w-1)/2$ pairs per head instead of $T(T+1)/2$ ($12.1\%$ of pairs at $T=65{,}536,w=4096$, or $34.1\%$ when interleaved $3{:}1$ with one full layer~\cite{gem,gem3}) and propagating information across at most $L(w-1)$ tokens after $L$ local layers. \emph{Chunked Attention} (used alongside iRoPE in Llama~4~\cite{llama4}) instead partitions the sequence into disjoint aligned blocks of size $C$ ($[0,C),[C,2C),\ldots$) so every query inside a block shares identical KV tile loads on Tensor Cores without rolling ring buffers, while \emph{Dual Chunk Attention (DCA)}~\cite{dca} augments intra-chunk attention with relative-clamped successive-chunk and distant-chunk rotary indices for training-free length extrapolation.
+\item \textbf{Attention Sinks and Learnt Sink Bias Logits.} Why does naive sliding-window eviction collapse as soon as token~0 scrolls out of the window? Because $\sum_j A_{ij}=1$, an attention head that finds \emph{no} relevant key for the current query still has to place probability mass $1.0$ somewhere; during pretraining, heads spontaneously turn token~0 (whose representation is visible to every position in the sequence.) into a near-zero-value garbage collector, or \emph{attention sink}~\cite{sink}. Retaining the first four initial tokens permanently alongside the rolling window (StreamingLLM~\cite{sink}) restores perplexity on infinite streams. More cleanly still, \texttt{gpt-oss}~\cite{gptoss} introduces a single trainable scalar \emph{sink logit} $s_h\in\mathbb R$ per attention head directly into the softmax denominator without associated value contribution:
+ \[
+  A_{ij}=\frac{\exp(S_{ij})}{e^{s_h}+\sum_{k\le i}\exp(S_{ik})},\qquad o_i=\sum_{j\le i}A_{ij}V_j .
+ \]
+ When $s_h\gg S_{ik}$, all active weights $A_{ij}\to 0$ and the head cleanly outputs zero rather than dumping noise onto token~0.
+\end{itemize}
+
+\section{Unified Gated Linear Attention, State-Space Models and Hybrid Reality}\label{long:linear}
+
+Can we eliminate the $O(T)$ KV cache altogether by compressing the causal history into a fixed-size matrix state? Drop the softmax exponential and replace $\exp(q_t^\top k_j/\sqrt a)$ by a factorised kernel $\phi(q_t)^\top\phi(k_j)$, or more generally maintain a recurrent matrix memory $S_t\in\mathbb R^{a\times r}$ updated by an outer product of value $v_t\in\mathbb R^a$ and key $k_t\in\mathbb R^r$ modulated by a forget gate $G_t$:
+\[
+ S_t = G_t\odot S_{t-1} + v_t k_t^\top,\qquad y_t = S_t q_t .
+\]
+Inference now updates $S_t$ in $O(ar)$ operations and constant memory per token regardless of sequence length $T$. Furthermore, whenever $G_t$ depends on the current input $x_t$ rather than $S_{t-1}$, the affine state transition $S\mapsto G_t\odot S + U_t$ ($U_t=v_t k_t^\top$) forms an associative monoid under composition:
+\[
+ (G_2,U_2)\circ(G_1,U_1)=(G_2\odot G_1,\; G_2\odot U_1 + U_2).
+\]
+A parallel prefix scan (or hardware-aligned chunkwise intra-chunk matmul plus inter-chunk scan~\cite{ssd,gla}, verified against sequential recurrence in \texttt{code/frontier\_checks.py}) therefore trains the recurrence concurrently across all $T$ tokens on Tensor Cores:
+
+\begin{lstlisting}[caption={Exact Chunked Parallel Prefix Scan Over Associative Affine State Maps}]
+for every chunk in parallel:
+    A, B = 1, 0
+    for a, b in this chunk in order:
+        A, B = a*A, a*B + b
+    save (A, B)
+prefix = exclusive_scan(saved maps, composition in time order)
+for every chunk in parallel:
+    s = apply(prefix[chunk], initial_state)
+    for a, b in this chunk in order:
+        s = a*s + b
+        emit s
+\end{lstlisting}
+Test chunked scans on non-multiple sequence lengths and zero gates $a_t=0$ at chunk boundaries, where naïve division by cumulative products $\prod a_k$ divides by zero even though the monoid composition above remains exact.
+
+Nearly every modern sub-quadratic sequence layer is an instance of this gated matrix recurrence differentiated by the parameterisation of its forget operator~\cite{ssd,smolplay}:
+\begin{center}\small
+\begin{tabularx}{\linewidth}{lX}\toprule
+Architecture & State Transition and Forget Operator\\\midrule
+Unnormalised Linear Attention & $S_t = S_{t-1} + v_t\phi(k_t)^\top$ ($G_t=\mathbf 1$; state overflows without decay)\\
+Lightning Attention~\cite{minimax} & $S_t = \lambda S_{t-1} + v_t k_t^\top$ (fixed head-specific scalar decay $\lambda\in(0,1)$)\\
+Mamba / Mamba-2~\cite{mam,ssd} & $S_t = \alpha_t S_{t-1} + v_t k_t^\top$ (input-dependent scalar gate $\alpha_t=\exp(-\Delta_t A)\in(0,1)$)\\
+GLA / RWKV / mLSTM~\cite{gla,rwkv,rwkv6,xlstm} & $S_t = (\mathbf 1\,\alpha_t^\top)\odot S_{t-1} + v_t k_t^\top$ (channel-wise vector or outer-product decay gates)\\
+Gated DeltaNet~\cite{gdelta} & $S_t = S_{t-1}\bigl(\alpha_t I - \beta_t k_t k_t^\top\bigr) + \beta_t v_t k_t^\top$ (targeted Householder key-value erasure and overwrite)\\\bottomrule
+\end{tabularx}
+\end{center}
+
+Notice the fundamental information bottleneck shared by every fixed-size matrix state: an $a\times r$ matrix has rank at most $\min(a,r)$, so it cannot store more than $r$ linearly independent key-value associations without interference. Interleaving 3 to 7 linear-attention or Mamba blocks with 1 full softmax-attention block (hybrid architectures such as Jamba, Qwen3-Next, Falcon-H1 and MiniMax-01~\cite{minimax,hyb}) recovers exact recall on standard needle-in-a-haystack benchmarks~\cite{lost}. Yet frontier post-mortems warrant caution before abandoning full attention: after scaling hybrid Lightning Attention to 456B parameters in MiniMax-01~\cite{minimax}, the MiniMax team reverted to full softmax attention for \emph{MiniMax-M2}~\cite{minimaxm2,smolplay}, reporting that while linear-attention hybrids won small-scale validation-loss ablations, fixed-state compression degraded multi-hop compositional retrieval and numerical stability during long-horizon reinforcement learning at frontier scale. Always benchmark candidate hybrids on multi-hop retrieval (such as RULER~\cite{rdrule}) and RL reasoning rollouts rather than validation perplexity alone, and compare KV-compressed full attention (MLA and sparse block indexing below) at matched memory budgets.
+
+\input{chapters/longlab}
+
+\chapter{Mixture-of-Experts Routing, Granularity and Global Load Balancing}\label{experts}
+Every position in the decoder so far has used the same feedforward weights. Suppose you can store a much larger collection of weights than you can afford to multiply by each row. You could give each row a choice of feedforward networks and evaluate only those it selects~\cite{shazeermoe,switch,glam,mixtral}. A network available for selection is called an \emph{expert}. The function that scores the choices is the \emph{router}, which carries its own trainable parameters. Because discrete selection sits inside a deep residual stack, small numerical or statistical errors in those router scores can alter which subgraph executes on the next step~\cite{moehandbook}.
+
+Consider replacing $F$ in equation~\eqref{ff} by $E$ functions $F_1,\dots,F_E$ of identical input and output width $d$ and intermediate width $f$. From each normalised row $x\in\mathbb R^d$, a linear router computes $E$ affinity logits $s(x)=W_r x\in\mathbb R^E$. Let $S(x)\subset\{1,\dots,E\}$ contain the indices of the $k$ largest scores. Post-selection softmax routing evaluates only those $k$ experts and returns
+\begin{equation}
+ F_{\mathrm{mix}}(x)=\sum_{e\in S(x)}p_e(x)F_e(x),\qquad
+ p_e(x)=\frac{\exp s_e(x)}{\sum_{j\in S(x)}\exp s_j(x)}.\label{moe:mix}
+\end{equation}
+Every token still traverses the shared attention sublayer, while its feedforward computation touches $k$ out of $E$ expert parameter sets.
+
+\section{Router Scoring, Combining Weights and Logit Precision}\label{moe:scoring}
+Take $k=1$ in equation~\eqref{moe:mix}. On the single winning index $e$, the renormalised weight $p_e(x)$ is identically $1$. Away from exact score ties the winning index is locally constant, so the derivative of the task loss with respect to every router score $s_i(x)$ vanishes. An optimiser can update the expert matrices while leaving the router frozen at its random initial partition.
+
+Switch Transformer~\cite{switch} restores a nonzero gradient at $k=1$ by computing softmax over all $E$ experts first, picking the maximum index $j$, and multiplying $F_j(x)$ by its unrenormalised probability $p_j(x)=\exp s_j(x)/\sum_{m=1}^E \exp s_m(x)$. Holding $j$ locally fixed, $\partial p_j/\partial s_i = p_j(\mathbf 1_{\{i=j\}}-p_i)$, so task gradients pull $p_j$ up or down depending on whether $F_j(x)$ aligns with the negative loss gradient. Retaining $k>1$ experts supplies a direct comparison inside each token even under post-selection renormalisation: applying the softmax Jacobian of Chapter~\ref{head} to equation~\eqref{moe:mix} gives $\partial F_{\mathrm{mix}}/\partial s_i = p_i(F_i - F_{\mathrm{mix}})$ for each $i\in S(x)$, while unselected indices $i\notin S(x)$ receive zero task derivative on this row.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\sffamily\small]
+\foreach \i in {1,...,4}{
+\node[draw=ink,rounded corners] (t\i) at (0,-\i) {Row \i};
+\node[fill=teal!12,minimum width=2cm] (e\i) at (5,-\i) {Expert \i};}
+\foreach \a/\b in {1/1,2/1,3/2,4/1}{\draw[teal,thick,->] (t\a.east)--(e\b.west);}
+\foreach \a/\b in {1/3,2/2,3/3,4/3}{\draw[ochre,->,dashed] (t\a.east)--(e\b.west);}
+\foreach \i/\n in {1/3,2/2,3/3,4/0}\node[right] at (6.3,-\i){\n\ assignments};
+\end{tikzpicture}
+\caption{Two Choices per Row. Eight assignments average two per expert. An implementation with fixed two-row buffers per expert overflows twice while expert 4 sits idle.}\label{routing}
+\end{figure}
+
+Check that derivative on a scalar hand calculation before writing a custom kernel. Suppose two selected experts return $2$ and $8$ with combining weights $3/4$ and $1/4$, so $F_{\mathrm{mix}} = 3.5$. Raising the first score pulls the mixture towards $2$ at rate $(3/4)(2-3.5) = -1.125$; raising the second pulls it towards $8$ at rate $(1/4)(8-3.5) = +1.125$. Their sum vanishes because adding a constant to every score leaves softmax weights invariant. Notice also that if both selected experts return $2$, both derivatives vanish: a router learns preferences only where its selected experts disagree along the upstream gradient direction.
+
+Modern frontier MoEs differ systematically in how they map raw logits $s_e(x)$ to combining weights $p_e(x)$~\cite{moehandbook}:
+\begin{itemize}
+\item \textbf{Softmax Ordering, Independent Sigmoids and Unbounded Softplus Roots.} Evaluating softmax over all $E$ logits before truncating to top-$k$ (\texttt{softmax-then-topk}~\cite{switch,olmoe}) leaves $\sum_{e\in S(x)} p_e(x) < 1$ unless renormalised, whereas \texttt{topk-then-softmax} in equation~\eqref{moe:mix} forces direct competition among the $k$ winners. DeepSeek-V3~\cite{ds,lossfree} removes inter-expert exponent competition prior to selection by scoring each expert independently with a logistic sigmoid $g_e(x)=\sigma(s_e(x))$ and normalising over the selected set, $p_e(x)=g_e(x)/\sum_{j\in S(x)} g_j(x)$. Notice why auxiliary-loss-free selection biases $b_e$ (Section~\ref{moe:balance}) pair naturally with \texttt{sigmoid} or \texttt{sqrtsoftplus} rather than \texttt{softmax}: softmax divides by $\sum_{m=1}^E \exp s_m(x)$, coupling the probability gap between two experts to every other expert's logit on that token, whereas elementwise gates score each expert on an independent margin scale~\cite{lossfree,moehandbook}. Because $\sigma'(u)=\sigma(u)(1-\sigma(u))$ decays exponentially once $|u|>6$, strongly favoured experts saturate to equal unit gates and lose router plasticity; DeepSeek-V4 and DeepSeek-V4.1-Flash~\cite{frv4,dsv41} replace bounded sigmoids with $\sqrt{\operatorname{softplus}(s_e(x))} = \sqrt{\log(1+e^{s_e(x)})}$, which vanishes smoothly as $s_e\to -\infty$ and grows as $\sqrt{s_e}$ with non-vanishing derivative $1/(2\sqrt{s_e})$ at positive margins.
+\item \textbf{Continuous ReLU Routing and Million-Expert Product Keys.} Discrete $\arg\text{top-}k$ selection drops unselected gradients and fixes active compute at $k$ per token. ReMoE~\cite{remoe} replaces top-$k$ with continuous ReLU weights $p_e(x)=\max(0, s_e(x))$ coupled to an adaptive $L_1$ sparsity penalty tuned online to maintain target mean density $k/E$, making the active set size adaptive per token and differentiable at activation boundaries. At extreme expert counts ($E\ge 10^6$), computing $s(x)=W_r x$ densely would cost more FLOPs than the experts themselves: PEER~\cite{peer} decomposes $E = M^2$ singleton-width experts across two Cartesian product codebooks of size $M=\sqrt{E}$ in $\mathbb R^{d/2}$, retrieving the top-$k$ pairs in $O(d\sqrt{E})$ operations.
+\item \textbf{Variance Contraction and the Routed Scaling Multiplier.} Let us compute the output norm of a fine-grained top-$k$ mixture at initialisation. Suppose the $k$ selected expert vectors $F_e(x)\in\mathbb R^d$ have zero mean, unit coordinate second moment $\mathbb E\|F_e(x)\|_2^2/d = 1$, and negligible pairwise correlation, combined under flat initial weights $p_e(x)\approx 1/k$. Then
+\[
+ \frac{1}{d}\mathbb E\left\|\sum_{e\in S(x)}\frac{1}{k}F_e(x)\right\|_2^2
+ = \sum_{e\in S(x)}\frac{1}{k^2}\cdot\frac{1}{d}\mathbb E\|F_e(x)\|_2^2
+ = \frac{1}{k},
+\]
+contracting coordinate RMS by $1/\sqrt{k}$ ($0.354$ at $k=8$, verified numerically in \texttt{code/frontier\_checks.py}; skipping post-top-$k$ renormalisation lets output norm fluctuate token-by-token with top-$k$ probability mass, degrading validation loss from $2.183$ to $2.219$ at granularity $8$~\cite{moefg50}). Multiplying $F_{\mathrm{mix}}(x)$ by an explicit \emph{routed scaling factor} $\gamma_{\mathrm{route}}\approx \sqrt{k}$ ($2.5$ at $k=8$ in DeepSeek-V3~\cite{ds} and $2.828\approx\sqrt{8}$ in Kimi~K2~\cite{kim} and 50B fine-grained sweeps~\cite{moefg50}) restores $O(1)$ branch variance under flat uncorrelated routing, though shipped models tune $\gamma_{\mathrm{route}}$ jointly with downstream norms and shared experts (for example, Kimi~K3 sets $\gamma_{\mathrm{route}}=1.0$ at $k=16$ of $896$ once paired with pre-up-projection RMSNorm~\cite{kimik3,moehandbook}). Contrast post-expert scaling with Llama~4's pre-expert input weighting $F_e(p_e(x)x)$~\cite{llama4}: because bilinear SwiGLU satisfies $\operatorname{SiLU}(\alpha xU)\odot(\alpha xW)\approx \tfrac12\alpha^2 (xU)\odot(xW)$ near the origin, pre-multiplying $x$ by a small router score $p_e\approx 1/k$ attenuates initial outputs and weight gradients quadratically in $p_e$ unless initialised accordingly.
+\item \textbf{Sharpness Telemetry, Logit Standardisation and FP32 Router Arithmetic.} From periodic routing traces with normalised selected weights $q_e(x)=p_e(x)/\sum_{j\in S(x)}p_j(x)$ and scaled weights $w_e(x)=\gamma_{\mathrm{route}}q_e(x)$, track three per-layer diagnostics~\cite{moehandbook}: the dominance ratio $\mathrm{Max1}/\mathrm{Max2}$ (largest over second-largest selected weight, which collapses towards $1.0$ when a flat router averages its top-$k$ slots~\cite{skywork}), selected-weight entropy $-\sum_{e\in S(x)}q_e\log q_e\in[0,\log k]$, and estimated mixture RMS $\sqrt{\sum_{e\in S(x)} w_e^2}$. Rather than injecting multiplicative input jitter~\cite{switch} or relying solely on input RMSNorm (which still sharpens as $\|W_r\|_F$ grows), Skywork-MoE~\cite{skywork} standardises each token's router logits across experts to zero mean and unit variance before multiplying by a target sharpness scale $\lambda_{\mathrm{std}}$. Above all, keep the router GEMM $W_r x$, bias addition, normalisation and $\arg\text{top-}k$ strictly in \textbf{FP32} even when attention and expert MLPs run in BF16, FP8 or FP4~\cite{stmoe,megcoremoe,moehandbook}. Consider why: if router logits drift around a common offset $+64$ (inside $[2^6, 2^7)$, where BF16 spacing is $2^{6-7}=0.5$) while inter-expert margins are $0.05$, casting to BF16 quantises competing logits onto identical $0.5$ grid points, flipping the selected top-$8$ set on $100\%$ of tokens in \texttt{code/frontier\_checks.py} where FP32 flips $0\%$. Pair FP32 router execution with ST-MoE's router Z-loss~\cite{stmoe},
+\[
+ \mathcal L_z = \frac{c_z}{BT}\sum_{b=1}^B\sum_{t=1}^T\left(\log\sum_{e=1}^E\exp s_e(x_{b,t})\right)^2,
+\]
+at $c_z\in[10^{-4}, 10^{-3}]$ for softmax routers whose logits drift upward (the square root of the unscaled logged Z-loss directly gives RMS $\operatorname{logsumexp}$ across tokens). Note that Z-loss \emph{alone} does not eliminate BF16 selection flips: pulling $\operatorname{logsumexp}$ near zero shifts the $8$-th of $64$ logits from roughly $+3.6$ to $-2.2$, both inside BF16 binade $[2^1, 2^2)$ (grid step $1/64$), so only FP32 arithmetic ($65{,}536\times$ finer mantissa resolution) prevents tie-induced routing flips~\cite{moehandbook}.
+\end{itemize}
+
+\section{Token Choice, Expert Choice and Lookup Sparsity}\label{moe:choice}
+In equation~\eqref{moe:mix} each token chooses $k$ rows of its own score vector $s(x_t)$. Because $S(x_t)$ depends exclusively on $x_t$, \emph{token-choice} routing is automatically causal, at the price of irregular per-expert assignment counts (Figure~\ref{routing}). Zhou et al.~\cite{expchoice} proposed transposing the selection axis in \emph{Expert-Choice} routing: across a sequence of $T$ tokens, each expert $e\in\{1,\dots,E\}$ inspects column $e$ of the score table $S\in\mathbb R^{T\times E}$ and selects its highest-scoring $C = Tk/E$ tokens. Every expert receives an identical bucket size $C$ with zero overflow and allows important tokens to attract more than $k$ experts while trivial tokens attract zero.
+
+Why, then, do causal autoregressive foundation models reject sequence-wide Expert Choice? Check causality at position $t < T$: whether $s_e(x_t)$ ranks among the top $C$ entries of $\{s_e(x_1),\dots,s_e(x_T)\}$ depends directly on the future values $\{s_e(x_{t+1}),\dots,s_e(x_T)\}$. During parallel teacher-forced pretraining, future high-scoring tokens displace token $t$ from expert $e$, leaking information backwards across time and creating a train-inference mismatch during single-token autoregressive decoding where future positions do not exist. Sun et al.~\cite{expthresh} restore causality while retaining variable per-token compute via \emph{Expert-Threshold} routing: each expert tracks a scalar admission cutoff $\tau_e$ updated between steps as an exponential moving average of the $(1-k/E)$ score quantile on \emph{previous} batches, and during forward execution token $x_t$ activates $\{e : s_e(x_t) > \tau_e\}$ using only its own causal state and the frozen scalar vector $\tau$.
+
+Dynamic neural routing is one of two orthogonal ways to decouple stored parameters from active FLOPs. The second axis is \textbf{deterministic lookup sparsity}. Early Hash Layers~\cite{hashmoe,clarkmoe} replaced learned routers entirely by hashing token IDs to fixed expert MLPs, avoiding load collapse while forfeiting contextual disambiguation of polysemous words. Frontier architectures instead pair routed MoE MLPs with massive $O(1)$-lookup \textbf{conditional memory tables} so routed experts need not waste active FLOPs memorising static named entities and lexical collocations. Cheng et al.~\cite{engram} introduce \textbf{Engram} (deployed in DeepSeek-V4.1-Flash~\cite{dsv41}): at selected layers, multi-head rolling hashes map local surface token $n$-grams into multi-hundred-billion-parameter embedding tables, and a lightweight linear gate computed from the contextual hidden state $h_t$ modulates the retrieved vector before residual addition. Because input token IDs are known before layer $1$ runs, Engram rows can be prefetched asynchronously over PCIe from abundant host CPU DRAM while GPUs execute earlier attention blocks. Controlled iso-FLOP and iso-parameter scaling laws by Liu et al.~\cite{embmoe} establish when lookup tables pay for their memory: below $8\times$ active-expert parameters, dedicating memory to routed MoE experts dominates; near $12\times$ active-expert parameters ($E/k\gtrsim 12$), $n$-gram embedding tables match additional routed experts and pull ahead thereafter on validation loss, provided lookup parameters stay below roughly $50\%$ of the total sparse parameter budget.
+
+\section{Load Balancing, Maximal Violation and Feedback Control}\label{moe:balance}
+With $B$ independent tokens and uniformly chosen subsets of size $k$, each expert receives a binomial count with mean $\bar c = Bk/E$ and variance $B(k/E)(1-k/E)$. Real corpora violate independence because repeated code templates or monolingual shards dispatch thousands of tokens identically. Under a fixed capacity factor $\alpha_{\mathrm{cap}}$, each expert accepts at most $\lceil \alpha_{\mathrm{cap}} Bk/E\rceil$ rows (raising $\alpha_{\mathrm{cap}}$ from $1.0$ to $1.5$ in Figure~\ref{routing} prevents both overflows at the cost of four padded rows), whereas dropless block-sparse kernels such as \texttt{MegaBlocks}~\cite{megablocks} pack irregular per-expert token buckets into block-sparse tiles so zero tokens are dropped during pretraining.
+
+\begin{lstlisting}[caption={Dropless Token Dispatch and Weighted Combination}]
+score all rows and select k distinct experts for each
+store records (expert, source row, coefficient)
+sort records by expert and count each group
+send input rows and return addresses to expert owners
+compute each group, preserving its return addresses
+send output rows back to their sources
+sum coefficient times output into each source row
+\end{lstlisting}
+If the return buffer uses assignment instead of accumulation, the last expert to arrive overwrites earlier contributions; always test a new dispatch kernel with two identical experts whose combining weights sum to one before distributing experts across nodes.
+
+Because synchronous expert-parallel steps wait for the single most overloaded expert, measure load skew directly via \textbf{Maximal Violation} (\texttt{MaxVio}~\cite{lossfree,moehandbook}) on global per-expert assignment counts $c=(c_1,\dots,c_E)$:
+\[
+ \mathrm{MaxVio}(c) = \frac{\max_{1\le e\le E} c_e}{\bar c} - 1,
+ \qquad \bar c = \frac{1}{E}\sum_{e=1}^E c_e = \frac{Bk}{E}.
+\]
+Uniform routing gives $\mathrm{MaxVio}=0$, whereas routing every token to one expert gives $\mathrm{MaxVio}=(E/k)-1$ for distinct top-$k$ choices (or $E-1$ at $k=1$). Compare \texttt{MaxVio} against classic Switch auxiliary balancing~\cite{switch}, which adds $\mathcal L_{\mathrm{aux}} = \lambda_{\mathrm{aux}} E\sum_{e=1}^E f_e P_e$, where $f_e = c_e/(Bk)$ is the dispatched token fraction (scaled so $\sum_e f_e = 1$) and $P_e = \frac{1}{B}\sum_{i=1}^B p_e^{\mathrm{all}}(x_i)$ is the mean full-expert router probability. Observe the \textbf{flat-router auxiliary-loss mirage} noted by Tazi et al.~\cite{moehandbook} and verified deterministically in \texttt{code/frontier\_checks.py}: whenever router logits sit near zero so $p_e^{\mathrm{all}}(x_i) \approx 1/E$ for every token, $P_e = 1/E$ identically, and therefore
+\[
+ E\sum_{e=1}^E f_e P_e = E\sum_{e=1}^E f_e\cdot\frac{1}{E} = \sum_{e=1}^E f_e = 1.0
+\]
+\emph{regardless of the actual assignment counts $f_e$}. Even if tie-breaking or a tiny bias sends $100\%$ of tokens to expert $1$ ($\mathrm{MaxVio} = 15.0$ at $E=16, k=1$), $\mathcal L_{\mathrm{aux}}/\lambda_{\mathrm{aux}}$ prints $1.000$, identical to a perfectly balanced router. Always monitor per-layer \texttt{MaxVio} and non-empty expert counts alongside $\mathcal L_{\mathrm{aux}}$.
+
+Two scope decisions determine whether load balancing preserves or destroys domain specialisation:
+\begin{enumerate}
+\item \textbf{Global-Batch Versus Micro-Batch Histogram Scope.} Qiu et al.~\cite{moeglobal} identified a silent flaw across distributed MoE trainers (verified in \texttt{code/frontier\_checks.py}): if $f_e$ is computed \emph{locally inside each microbatch} on each data-parallel rank, a rank currently processing a packed $4{,}096$-token Python file is penalised unless it scatters Python tokens evenly across all $E$ experts, yielding loss $1.8\lambda_{\mathrm{aux}}$ instead of $1.0\lambda_{\mathrm{aux}}$ on globally balanced domain-specialised workers. Issuing one asynchronous \texttt{all\_reduce} over the $E$-element count vector across the \emph{global batch} (accumulated in exact \texttt{int64} or \texttt{fp32}, never \texttt{bf16} where counts above $256$ round and corrupt updates) lets Python sequences route to code experts and French sequences route to French experts while keeping cluster-wide load balanced~\cite{moeglobal,qwen}, at a measured $+5.8\%$ step-time trade-off on a $43\text{B}$ MoE ($\sim 1\%$ from count communication and $\sim 4.8\%$ from per-GPU microbatch variance~\cite{moeglobal}). DeepSeek-V3~\cite{ds} pairs global-batch bias balancing with a tiny sequence-level auxiliary penalty ($\alpha=10^{-4}$) solely to guard single-request inference batches against extreme intra-document concentration, Dai et al.~\cite{dsmoe} relax balancing from individual experts to EP \emph{device groups} when multiple experts co-reside on one GPU, and DeepSeek-V4.1-Flash~\cite{dsv41} maintains \emph{modality-split selection biases} $b_e^{(m)}$ across text and visual streams so dense image bursts cannot crowd out text quotas (trading away pure single-modality expert specialisation in exchange for guaranteed per-modality capacity~\cite{moehandbook}).
+\item \textbf{From Fixed-Step Sign Biases to PID Feedback and Quantile Balancing.} Auxiliary gradient terms $\nabla\mathcal L_{\mathrm{aux}}$ push router features orthogonal to next-token prediction. Wang et al.~\cite{lossfree} and DeepSeek-V3~\cite{ds} remove that gradient interference via \emph{auxiliary-loss-free balancing}: maintain an un-differentiated FP32 bias $b_e$ added only inside $\arg\text{top-}k(g_e(x)+b_e)$ while evaluating combining weights $p_e(x)$ from unbiased $g_e(x)$, updating $b_e \leftarrow b_e - \gamma\,\operatorname{sign}(c_e - \bar c)$ after each global step (re-centring $b_e \leftarrow b_e - \frac{1}{E}\sum_j b_j$ prevents the mean bias drift of $+2.2$ to $+8.0$ observed across layers of uncentred checkpoints~\cite{moehandbook}). At high expert counts ($E > 128$) or across non-stationary stage shifts, however, a fixed sign step $\gamma=10^{-3}$ suffers severe control lag~\cite{slicingmoe,controlmoe}: Li et al.~\cite{slicingmoe} measure busiest-expert load climbing to $20\times$ the mean at $E=128$ and $50\times$ at $E=1{,}024$ under $\gamma=10^{-3}$, and if switching from web prose to a math/code annealing mix shifts natural affinities by $0.4$, a $10^{-3}$ step needs $400$ updates to re-equilibrate ($\mathrm{MaxVio} = 6.50$ after one step in \texttt{code/frontier\_checks.py}), whereas raising $\gamma$ induces bang-bang limit oscillations.
+
+Treating load error $e_t = (c_t - \bar c)/\bar c$ as a non-stationary closed-loop control signal~\cite{controlmoe}, LongCat-Flash~\cite{longcat} and Jin et al.~\cite{idbal} replace sign steps with proportional linear or mean-centred proportional-integral-derivative updates (\textbf{ID/PID Balancing}), scaling corrections with overload magnitude while damping steady-state oscillation. Better still, \textbf{Quantile Balancing} (deployed at $E=896$ in Kimi~K3~\cite{kimik3} and formalised by Neitemeier et al.~\cite{exactqb}) solves for the equilibrating bias directly from the batch score margins. For token $i$ and expert $e$, let $\tau_{i,-e}$ denote the $k$-th largest shifted score among peers $j\ne e$ (equal to the $(k+1)$-th row order statistic when $e\in S(x_i)$ and the $k$-th otherwise). Expert $e$ enters $S(x_i)$ if and only if $b_e > \tau_{i,-e} - s_{i,e}$; placing $b_e$ at the $\bar c$-th smallest value of $\{\tau_{i,-e} - s_{i,e}\}_{i=1}^B$ over a few damped coordinate passes drives \texttt{MaxVio} from $6.50$ down to $0.031$ on the same skewed batch in \texttt{code/frontier\_checks.py}. As Neitemeier et al.~\cite{exactqb} prove, computing quantiles locally per DP microbatch and averaging them across ranks leaves severe local skew under document heterogeneity (holding global-batch $\mathrm{MaxVio}$ at $0.92$ while worst-layer microbatch $\mathrm{MaxVio}$ hit $5.96$, nearly $7\times$ fair share, on a $7.5\text{B}$ run); merge global margin histograms across ranks as Kimi~K3 does, and always log microbatch \texttt{MaxVio} beside global-batch \texttt{MaxVio}.
+\end{enumerate}
+
+\section{Granularity, Latent Experts, Activations and Block Wiring}\label{moe:granularity}
+Once routing and balancing are stable, five architectural dimensions govern accuracy per FLOP and per communicated byte:
+\begin{enumerate}
+\item \textbf{Efficiency Ratio and the Fine-Grained Granularity Plateau.} Tian et al.~\cite{moeel} measure MoE compute advantage by the dense-to-sparse FLOP ratio $\mathrm{EL} = C_{\mathrm{dense}}/C_{\mathrm{MoE}}$ required to reach identical validation loss, observing $4\times$ to $7\times$ efficiency gains as sparsity $E/k$ scales to $64\times$ to $128\times$ given sufficient training tokens. At fixed active FLOPs and total parameters, Krajewski et al.~\cite{moefg,moefg50} and DeepSeekMoE~\cite{dsmoe,frv2} subdivide each expert's intermediate width $f$ by $m$ while scaling both $E$ and $k$ by $m$: splitting $E=8, k=2$ into $E=64, k=16$ (or $E=256, k=8$ in DeepSeek-V3~\cite{ds} and $E=384, k=8$ in Kimi~K2~\cite{kim}) expands distinct active combinations from $\binom{8}{2}=28$ to $\binom{64}{16}\approx 4.9\times 10^{14}$. Controlled sweeps across memory and latency ceilings by Liew et al.~\cite{liewmoe} and Li et al.~\cite{slicingmoe} show that subdividing below $f\approx d/4$ ($E\approx 128\text{ to }256$) hits diminishing loss returns while enlarging router matrix cost $dE$ and pushing small per-expert GEMM tiles onto the HBM bandwidth slope.
+\item \textbf{LatentMoE Compression.} How can we double or quadruple expert granularity beyond that plateau without multiplying inter-node \texttt{all\_to\_all} bytes? \textbf{LatentMoE}~\cite{latentmoe} (shipped in Nemotron~3~Super~\cite{nemotron3s} and Kimi~K3~\cite{kimik3}) projects each token $x\in\mathbb R^d$ through a shared linear bottleneck $W_{\mathrm{down}}\in\mathbb R^{\ell\times d}$ down to latent width $\ell = d/\alpha$ ($\alpha\in\{2,4\}$) \emph{before} network dispatch, executes all $k$ selected experts in $\mathbb R^\ell$, combines the weighted latent outputs, applies an explicit latent \texttt{RMSNorm} after combine and immediately prior to the shared up-projection $W_{\mathrm{up}}\in\mathbb R^{d\times \ell}$ (Kimi~K3's cure for routed-branch activation blowups at $2.8\text{T}$ scale~\cite{kimik3,moehandbook}), and maps once back to $\mathbb R^d$. Compressing token width by $\alpha$ shrinks both \texttt{all\_to\_all} wire traffic and per-expert weight matrices by $\alpha\times$, freeing budget to scale $E$ and $k$ by $\alpha\times$ at unchanged expert parameters and communication bytes ($+4.6$ MMLU-Pro points on a matched $73\text{B}$-A$8\text{B}$ ablation, traded against two shared $d\times\ell$ projections that lower batch-$1$ decode speed by $\sim 12\%$~\cite{latentmoe}).
+\item \textbf{Shared Experts and Zero-Compute Variable Allocation.} Dedicating $1$ or $2$ always-active shared experts on local NVLink (either added at fixed unit weight~\cite{dsmoe,ds} or modulated by a learned scalar sigmoid~\cite{qwen}) captures common syntactic features without network hops: when renormalised routed weights sum to $\gamma_{\mathrm{route}}$, an ungated unit-weight shared expert contributes a baseline weight share of $1/(1+\gamma_{\mathrm{route}})$ ($28.6\%$ at $\gamma_{\mathrm{route}}=2.5$, rising to $50\%$ at $\gamma_{\mathrm{route}}=1.0$~\cite{moehandbook}). Always deduct shared experts from the routed active budget $k$ in iso-FLOP comparisons (adding one on top of fixed $k$ increases active FLOPs and slows inference), and note that on moderate-$E$ models Muennighoff et al.~\cite{olmoe} and Li et al.~\cite{slicingmoe} find zero or slightly negative validation-loss gain from sacrificing a routed slot ($k=8 \to 7\text{ routed} + 1\text{ shared}$). To vary active FLOPs dynamically across easy and hard tokens without abandoning token-choice top-$k$, LongCat-Flash~\cite{longcat} selects $k=12$ slots from $512$ FFN experts plus $256$ parameter-free identity experts $F_z(x)=x$, holding average active FFN count at $8$ per token via proportional bias control while per-token active parameters range from $18.6\text{B}$ to $31.3\text{B}$.
+\item \textbf{Quadratic Activation Growth and Rogue-Expert Clamping.} Bilinear SwiGLU $\operatorname{SiLU}(x_{\mathrm{gate}})\odot x_{\mathrm{lin}}$ and squared ReLU ($\operatorname{ReLU}^2$) scale \emph{quadratically} ($\propto \|x\|_2^2$) along large input directions. On low-traffic experts whose sparse update cadence lags global weight decay shrinkage, Huang et al.~\cite{step35} documented \emph{rogue experts} during Step~3.5~Flash pretraining whose L2 output norms grew quietly from $14\times$ to $5{,}700\times$ the layer median expert norm while scalar loss stayed flat, right before overflow. Prevent quadratic expert blowup either by hard asymmetric SwiGLU clamping, $x_{\mathrm{gate}}\leftarrow\min(x_{\mathrm{gate}}, c)$ and $x_{\mathrm{lin}}\leftarrow\operatorname{clamp}(x_{\mathrm{lin}}, -c, c)$ ($c=7$ in \texttt{gpt-oss}~\cite{gptoss} and $c=10$ in DeepSeek-V4.1-Flash~\cite{dsv41,moehandbook}), or by Kimi~K3's smooth bounded \texttt{SiTU-GLU}~\cite{kimik3}, $\bigl(s_g\tanh(x_{\mathrm{gate}}/s_g)\sigma(x_{\mathrm{gate}})\bigr)\odot\bigl(s_\ell\tanh(x_{\mathrm{lin}}/s_\ell)\bigr)$ with $(s_g, s_\ell)=(4, 25)$.
+\item \textbf{Leading Dense Blocks and Shortcut-Connected Overlap (\texttt{ScMoE}).} Replacing the first $1$ to $3$ blocks with dense SwiGLU layers (as in DeepSeek-V3~\cite{ds} and Kimi~K2/K3~\cite{kim,kimik3}; Llama~4 Maverick~\cite{llama4} alternates dense and MoE layers throughout) eliminates early \texttt{all\_to\_all} collectives at negligible FLOP-efficiency loss, though it does not automatically cure early-layer imbalance: the first routed MoE layer \emph{after} the dense prefix often still exhibits the highest \texttt{MaxVio} and must be monitored per layer, while Qwen3~\cite{qwen}, \texttt{gpt-oss}~\cite{gptoss} and DeepSeek-V4.1-Flash~\cite{dsv41} route every block from layer $1$~\cite{moehandbook}. Deeper in the stack, standard serial pre-norm wiring forces inter-node MoE \texttt{all\_to\_all} dispatch and combine to wait until attention finishes. \textbf{Shortcut-Connected MoE (\texttt{ScMoE}~\cite{scmoe,longcat})} feeds the routed branch from the preceding residual shortcut concurrently with the attention sublayer on a side communication stream while keeping any shared expert on post-attention features (Figure~\ref{moe:scmoe}), cutting unoverlapped dispatch/combine time from $25.3\%$ down to $8.4\%$ in LongCat-Flash~\cite{longcat} ($1.12\times$ to $1.14\times$ step speedup~\cite{scmoe}) at indistinguishable validation loss.
+\end{enumerate}
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\sffamily\footnotesize,
+ box/.style={draw=teal,fill=teal!8,rounded corners=2pt,minimum height=.58cm,inner sep=4pt},
+ comm/.style={draw=ochre,fill=ochre!14,rounded corners=2pt,minimum height=.58cm,inner sep=4pt}]
+\node[font=\sffamily\small\bfseries,anchor=west] at (-0.4,1.35) {Serial Pre-Norm Block};
+\node[box] (a1) at (1.1,0.75) {Attention};
+\node[comm] (d1) at (3.2,0.75) {Dispatch};
+\node[box] (e1) at (5.2,0.75) {Experts};
+\node[comm] (c1) at (7.2,0.75) {Combine};
+\node[box] (o1) at (9.1,0.75) {$h_{l+1}$};
+\draw[->] (-0.3,0.75)--(a1);
+\draw[->] (a1)--(d1);
+\draw[->] (d1)--(e1);
+\draw[->] (e1)--(c1);
+\draw[->] (c1)--(o1);
+
+\node[font=\sffamily\small\bfseries,anchor=west] at (-0.4,-0.25) {Shortcut-Connected Overlap (\texttt{ScMoE})};
+\node[box,minimum width=3.2cm] (a2) at (3.2,-0.85) {Local Attention GEMMs};
+\node[comm] (d2) at (1.3,-1.65) {Dispatch};
+\node[box] (e2) at (3.2,-1.65) {Experts};
+\node[comm] (c2) at (5.1,-1.65) {Combine};
+\node[box] (o2) at (7.5,-1.25) {Sum $h_{l+1}$};
+\draw[->] (-0.3,-1.25) -- (0.2,-1.25) |- (a2.west);
+\draw[->] (0.2,-1.25) |- (d2.west);
+\draw[->] (d2)--(e2);
+\draw[->] (e2)--(c2);
+\draw[->] (a2.east) -| (o2.north);
+\draw[->] (c2.east) -| (o2.south);
+\end{tikzpicture}
+\caption{Serial versus shortcut-connected (\texttt{ScMoE}) block dataflow. Reading the preceding shortcut lets cross-node \texttt{all\_to\_all} dispatch and combine overlap local attention compute.}\label{moe:scmoe}
+\end{figure}
+
+\section{Expert Exposure, Combinatorial Specialisation and Nested Families}\label{moe:audit}
+Suppose a $512$-expert layer selects $k=8$ experts per row. Under uniform assignment one expert receives $8/512 = 1/64$ of the rows: across $15$ trillion training tokens it processes $234.4$ billion rows. If a low-resource language accounts for $10^{-4}$ of the corpus and routing is statistically independent of language, each expert sees $23.4$ million rows in that language. Independence is the exact baseline hypothesis to test. Record the joint contingency matrix of data source by expert at every routed layer: normalise once by source totals to see where a language routes, and once by expert totals to see what dominates an expert's gradient updates.
+
+Consider a concrete single-step slice of one million tokens containing $10{,}000$ tokens in language A. Suppose expert $e$ processes $8{,}000$ of the tokens in A alongside $92{,}000$ tokens from other sources. The two conditional probabilities tell opposite stories if quoted in isolation:
+\[
+ P(\text{expert }e\text{ selected}\mid A)=0.80,\qquad
+ P(A\mid\text{expert }e\text{ selected})=0.08.
+\]
+Expert $e$ captures eight times the background rate of A, yet $92\%$ of its parameter gradient still comes from other languages. For a causal test of specialisation, freeze ordinary routing choices on a held-out evaluation set, replace expert $e$'s output by the $(k+1)$-th runner-up expert (recomputing combining weights over the modified set of size $k$), and compare the loss increase $\Delta\ell$ on A against length- and genre-matched passages in other languages and against transliterated copies of A that isolate script tokens from semantic content. In multimodal decoders, run the identical swap across paired diagram patches and their transcribed captions to locate the first depth at which visual and textual streams share experts.
+
+Why do per-expert token histograms in open models such as OLMoE~\cite{olmoe} frequently appear tied to shallow lexical identity, punctuation or part-of-speech slots rather than high-level academic subjects? Zhou et al.~\cite{beyondexp} reconcile shallow single-expert routing with deep domain capability by auditing \emph{beyond individual expert boundaries}: while a single fine-grained expert acts as a reusable syntactic or local operator, high-level semantic specialisation emerges in the \emph{co-activated subset} $S(x)\in\binom{\{1,\dots,E\}}{k}$, whose $k$-fold superposition separates domains that no marginal single-expert histogram isolates. Report subset Jaccard overlap $|S(x)\cap S(y)|/|S(x)\cup S(y)|$ across semantic pairs alongside marginal $P(e\mid\text{domain})$.
+
+Finally, deploying a single pretrained $E$-expert checkpoint across heterogeneous serving clusters often hits hard HBM ceilings where edge nodes fit only $E_1 < E_2 < E$ experts. Post-hoc expert pruning breaks those co-activated combinations and collapses perplexity. Tu et al.~\cite{nestedmoe} instead train a \textbf{Nested-MoE} over ordered nested prefixes $\mathcal E_1 \subset \mathcal E_2 \subset \dots \subset \mathcal E_M = \{1,\dots,E\}$: sampling an active prefix tier $\mathcal E_m$ per batch (or across parallel branches) and restricting top-$k$ routing and quantile/bias balancing to $\mathcal E_m$ concentrates foundational syntax and core reasoning inside $\mathcal E_1$ while layering long-tail factual breadth into outer shells $\mathcal E_M\setminus\mathcal E_1$, allowing one pretrained checkpoint to serve multiple memory budgets without retraining separate models.

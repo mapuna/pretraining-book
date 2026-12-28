@@ -1,0 +1,172 @@
+\section{Multi-Head Latent Attention and Absorbed Decoding}\label{fr:latent}
+A service accepts a city guide, a set of drawings and follow-up questions over a million-token session where a standard key-value cache would exceed the memory occupied by the model weights themselves. Rather than collapsing all heads onto one key group as in multi-query attention, Multi-Head Latent Attention (MLA)~\cite{frv2,ds} projects each token's residual state into a low-rank latent vector $c_s\in\mathbb R^r$ ($r\ll ha$) and absorbs the up-projections into queries and output heads during decoding.
+
+\subsection{Matrix Absorption and Low-Rank Rank Constraints}
+In Chapter~\ref{block}, each group of queries reads a common key and value. Suppose instead that all heads read a common vector $c_s\in\mathbb R^r$ at position $s$. A projection from the residual stream produces this vector. It can include a normalisation. Head $i$ reconstructs its own key and value from $c_s$ by means of matrices $K_i\in\mathbb R^{r\times a}$ and $V_i\in\mathbb R^{r\times b}$. Use column vectors in this chapter. For a content query $q_{ti}\in\mathbb R^a$ at position $t$, the unscaled content score is
+\[
+ q_{ti}^{\top}(K_i^\top c_s)=(K_iq_{ti})^\top c_s.
+\]
+On the left you expand every old key. On the right you transform the new query once. Once you have computed the attention probabilities $p_{tis}$, the corresponding identity for values is
+\[
+ \sum_{s\le t}p_{tis}V_i^\top c_s
+       =V_i^\top\left(\sum_{s\le t}p_{tis}c_s\right).
+\]
+The value projection is linear and independent of $s$. That is why it can be applied to the weighted mean. A nonlinear activation inserted between $V_i^\top$ and the sum would invalidate the step. The same $c_s$ supplies the two products. This is the useful property of the joint compression in multi-head latent attention (MLA), described in Sections 2.1.2 and 2.1.3 of the DeepSeek-V2 report \cite{frv2}.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[>=Stealth,font=\sffamily\small,
+ block/.style={draw=teal,rounded corners,fill=teal!6,minimum height=.86cm,align=center}]
+\node[block] (c) at (0,0) {Cached\\$c_s$};
+\node[block] (q) at (0,2) {Query\\$q_{ti}$};
+\node[block] (u) at (2.6,2) {Transform\\$K_iq_{ti}$};
+\node[block] (s) at (5.6,2) {Scores and\\probabilities};
+\node[block] (v) at (5.6,0) {Mean in $r$ dimensions\\$\sum_s p_{tis}c_s$};
+\node[block] (w) at (9.4,0) {Projection\\$V_i^\top$};
+\draw[->] (q)--(u);\draw[->] (u)--(s);
+\draw[->,teal,thick] (c.east)--(v.west);
+\draw[->,teal,thick] (c.east)--++(2,0)--++(0,.96)-|(s.south west);
+\draw[->] (s)--(v);\draw[->] (v)--(w);
+\node[align=center,text=ochre] (p) at (9.4,2) {Rotary\\score};
+\draw[->,ochre] (p)--(s);
+\end{tikzpicture}
+\caption{Two Reads of the Same Representation. Head $i$ projects its query into the common space and projects the result back out. The rotary coordinates have separate storage.}
+\end{figure}
+
+There is a rank restriction. Stack the reconstructed keys and values for a single token into one vector of length $h(a+b)$, with $h$ heads. Every such vector belongs to the image of the same linear map from $\mathbb R^r$. That image has dimension at most $r$. The head-specific projections allow different coordinates, but they cannot recover an arbitrary collection of $h$ independently chosen pairs of keys and values. A comparison against grouped queries should therefore train both networks, even if you can initialise one from a factorization of the other.
+
+\subsection{Decoupled Rotary Keys and DeepSeek-V3 Cache Accounting}
+Suppose you rotate the expanded content key by $R_s$ and the query by $R_t$. The score now contains
+\[
+ q_{ti}^\top R_t^\top R_s K_i^\top c_s
+   =(K_i R_s^\top R_t q_{ti})^\top c_s .
+\]
+The transformed query would have to depend on the position of the key being read. To retain the earlier calculation, give the query additional rotary coordinates $u_{ti}$ and cache a separate rotary key $r_s$ shared across heads. Here $u$ and $r_s$ already include the rotations. If they each have $p$ coordinates, a possible score is
+\begin{equation}
+ S_{tis}=\frac{(K_iq_{ti})^\top c_s+u_{ti}^\top r_s}{\sqrt{a+p}}.
+ \label{fr:mla}
+\end{equation}
+The normalising dimension is the original query-key dimension $a+p$; replacing it by $r+p$ merely because multiplication order changed alters softmax temperature.
+
+The DeepSeek-V3 report~\cite[Sec.~4.2]{ds} sets $L=61$, $h=128$, $a=b=128$, $r=512$ and $p=64$:
+\begin{center}
+\begin{tabular}{lrr}\toprule
+Representation & Elements & Bytes (16 bit)\\\midrule
+Expanded content and rotary & $128(128+128)+64$ & 65,664\\
+Latent and rotary & $512+64$ & 1,152\\
+Eight groups, $a=b=128$, no extra key & $8(128+128)$ & 4,096\\\bottomrule
+\end{tabular}
+\end{center}
+The first two rows implement the same attention. Their storage ratio is exactly 57. The last row describes another architecture. At $T=131072$, the second row requires $61(131072)(1152)$ bytes, or 8.578125 GiB per sequence before metadata, replication and partial pages. At a million binary positions ($2^{20}$) that would become 68.625 GiB. This extrapolation is a storage calculation and makes no assertion about the model's ability to use such a prefix.
+
+For each retained query-key pair in a head, the expanded form uses approximately $2(a+p+b)=640$ floating point operations. The absorbed form uses $2(2r+p)=2176$. The factor of 3.4 helps explain why the choice can reverse between prefill and single-token decoding. The two estimates exclude the cost of the projections themselves. A measured kernel comparison has to include them, the number of heads that reuse each load and the cost of writing temporary arrays.
+
+\subsection{Cotangent Equivalence Verification Between Expanded and Absorbed Kernels}
+If you compare two outputs on one prompt, the check can miss an error in a branch carrying tiny probability; draw a dense random output cotangent $g$ in FP64, differentiate $\langle g,Y\rangle$, and assert equality across both forward outputs and all six input/parameter gradients:
+
+\lstinputlisting[language=Python,firstline=1,lastline=27,caption={Expanded and Absorbed Attention on the CPU}]{code/latent.py}
+The letters in the Einstein sums are local to each expression. For example, the first axis of the latent array indexes source positions, and its second indexes coordinates. The rotary term in the code takes $u$ and $r_s$ as inputs, so this experiment checks the use of rotated coordinates. An implementation of the rotation itself needs the common-shift test of Chapter~\ref{long}.
+
+A gradient check must respect the inputs to the operation you intend to differentiate. If the key and value projections share a down projection, the derivative with respect to $c_s$ is the sum from the two uses. Detaching the value path can leave the forward result exact while training the down projection for the wrong problem. In the program, both forms agreed to the stated absolute and relative tolerances of $10^{-11}$ for the output and six derivative arrays.
+
+\section{Sparse Context Indexing and Block Compression}\label{fr:index}
+Suppose the guide contains two editions of the same drawing, and a full attention head assigns probability $0.51$ to the old drawing, $0.48$ to the revised drawing and $0.01$ elsewhere. A top-$1$ sparse selector that retains only the highest score records a hit on the dominant key yet shifts the value average from $0.51(1)+0.48(-1)=0.03$ all the way to $1.0$.
+
+\subsection{Output Perturbation Bounds Under Discarded Attention Mass}
+Let $S$ be the set retained by a selector in one row of a trained attention head. For the moment keep the query, keys and values fixed. Write $p$ for the full softmax and $\delta=\sum_{j\notin S}p_j$ for the discarded probability. A softmax recomputed on $S$ assigns $p_j/(1-\delta)$ to each retained key. The following estimate tells you what can be learned about the output before looking at the labels.
+
+\begin{proposition}\label{fr:omitted}
+For every finite collection of value vectors with $\|v_j\|\le R$, every probability vector $p$ and every set $S$ with $p(S)>0$, the full mean $y$ and the conditional mean $y_S$ satisfy $\|y-y_S\|\le 2R\delta$. For each $0<\delta<1$ this bound can be attained.
+\end{proposition}
+\begin{proof}
+For $\delta=0$ the means coincide. Otherwise write $y=(1-\delta)y_S+\delta y_{S^c}$. Subtraction gives $y-y_S=\delta(y_{S^c}-y_S)$. Both conditional means have norm at most $R$ by the triangle inequality. Set every retained value equal to one vector of norm $R$ and every omitted value equal to its negative to obtain equality.
+\end{proof}
+
+The exact identity in the proof is often more useful. Losing half the mass has no effect when the two means agree. A small amount of probability can matter when it carries a different sign in the one direction used by the output classifier. For a linear score $w^\top y$, the absolute change is at most $2\|w\|_2R\delta$ in Euclidean norm. In a stack, later queries depend on the changed outputs. Measure a fixed-row error and the change after running the whole network separately.
+
+\lstinputlisting[language=Python,firstline=29,lastline=33,caption={A Causal Candidate Set Including Short Prefixes}]{code/latent.py}
+If fewer than $k$ keys are available, the top-$k$ operation fills its remaining slots with forbidden indices. Intersecting the result with the original mask removes those indices. Applying the causal mask only after selecting on unrestricted scores could leave an empty row, and even a nonempty row would reveal the competition from future tokens.
+
+\subsection{Shared-Index Oracles and Trainable Lightweight Indexers}
+Suppose the selector has to return the same set of $k$ positions to all heads for one query. Given the full probability rows, the set maximising the mean retained mass consists of the $k$ largest entries of their mean. Indeed the objective is a sum over the selected indices. Any exchange of a selected entry with a larger omitted one increases it. This oracle requires full attention. Use it on a held-out sample to estimate how much a better index could save you under this particular criterion.
+
+The program \texttt{code/latent.py} uses four heads and 31 positions, and samples all six input arrays from independent standard normal coordinates. It compares the full output with the renormalized result for the oracle set. The reported norm is the mean Euclidean norm of the difference over individual head outputs and positions. It checks Proposition~\ref{fr:omitted} separately on each of those rows.
+\begin{center}
+\begin{tabular}{rrr}\toprule
+$k$ & Mean discarded mass & Mean output error\\\midrule
+1&0.68700&6.06513\\
+4&0.27933&1.73015\\
+16&0.02518&0.13837\\
+31&0&0\\\bottomrule
+\end{tabular}
+\end{center}
+The early rows need fewer than 16 keys, so at $k=16$ more than half the rows have zero error by construction. Group rows by legal prefix length before reporting means on million-token sequences.
+
+A trainable index replaces full attention scores with lightweight projections, as in DeepSeek-V3.2~\cite[Sec.~2]{frdsa}:
+\[
+ I_{ts}=\sum_i w_{ti}\max(0,\tilde q_{ti}^{\top}\tilde k_s).
+\]
+The query-dependent coefficients permit a head to suppress a match. Computing the scores over the entire causal prefix still visits quadratically many pairs in a long training sequence. The saving is in the work per pair and in avoiding the expensive attention calculation on most pairs.
+
+To initialise the index, let $\pi_{ts}$ be a target distribution obtained by combining full attention rows across heads and normalising. Train with
+\[
+ \sum_t\sum_{s\le t}\pi_{ts}\log\frac{\pi_{ts}}{\operatorname{softmax}(I_t)_s}.
+\]
+The derivative with respect to $I_{ts}$ is the predicted probability minus the target. It is available even for an index that would have omitted the right key. With hard selection alone, away from ties the chosen set stays constant under a small change of scores. The task loss would give no derivative through the discrete membership decision.
+
+The report describes 1,000 index warmup steps with 16 sequences of 128K tokens each. Taking K as 1024 gives 2.097 billion tokens. It then selects 2,048 keys, updates the main model on its language loss and trains the index on the selected set with detached inputs. The latter phase uses $15000(480)(131072)=943{,}718{,}400{,}000$ tokens. An alignment loss on the restricted set cannot directly penalise a key that never enters it; preserve a small sample on which you periodically calculate full teacher rows.
+
+Table~6 of the GLM-5 report \cite{glm} describes a related experiment on GLM-4.7-Flash. Here the joint phase uses 150 billion tokens. The difference in the two training budgets matters when planning a reproduction.
+\begin{center}
+\begin{tabular}{lrrr}\toprule
+RULER context & Original & Index warmup & Joint training\\\midrule
+4K &97.44&97.51&96.77\\
+32K&92.96&90.09&93.45\\
+64K&85.34&84.05&87.06\\
+128K&79.21&71.35&78.86\\\bottomrule
+\end{tabular}
+\end{center}
+The warmup costs 7.86 points at 128K in this comparison. Joint training recovers 7.51. A comparison against dense continuation on those same 150 billion tokens would tell you how much improvement the original model would have obtained with additional training. The three reported rows alone cannot answer that question.
+
+\subsection{Overlapping Block Compression Before Selection}
+In DeepSeek-V4~\cite[Secs.~2.3 and 4.2]{frv4}, a compressed sparse attention layer (CSA) first summarises groups of $m$ positions and then chooses among the resulting entries, whereas a heavily compressed attention layer (HCA) reads larger block summaries directly alongside a local sliding window.
+
+Consider the overlapping compression in CSA. Denote by $B_i$ the $i$th block of $m$ consecutive positions. Compute two projected values $c^A_j,c^B_j$ and corresponding score vectors $z^A_j,z^B_j$ at each position. Include within-block positional biases in $z$. For coordinate $d$, the summary of block $i$ is
+\[
+ C_{id}=
+ \frac{\sum_{j\in B_i}e^{z^A_{jd}}c^A_{jd}+
+       \sum_{j\in B_{i-1}}e^{z^B_{jd}}c^B_{jd}}
+      {\sum_{j\in B_i}e^{z^A_{jd}}+\sum_{j\in B_{i-1}}e^{z^B_{jd}}}.
+\]
+The first block has no predecessor. Every other summary uses $2m$ candidates per coordinate but advances by $m$. Two adjacent summaries can encode information from the same position through different projections. Each coordinate has its own normalised weights. A single scalar attention weight for each position would impose a further restriction.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=.61cm,y=.82cm,>=Stealth,font=\small\sffamily]
+\foreach \i in {0,...,15}{\node[fill=ink!8,minimum width=.53cm] at (\i,0){\i};}
+\foreach \i/\name in {1.5/0,5.5/1,9.5/2,13.5/3}{
+\node[draw=teal,fill=teal!7,minimum width=2cm] at (\i,1.3) {$B_{\name}$};}
+\foreach \i/\name in {5.5/1,9.5/2,13.5/3}{
+\node[draw=ink,minimum width=1.4cm] at (\i,3.4){$C_{\name}$};
+\draw[->,thick,teal] (\i,1.63)--(\i,3.05) node[midway,right] {$A$};
+\draw[->,ochre,thick] (\i-4,1.63)--(\i-.85,3.05) node[midway,above] {$B$};}
+\end{tikzpicture}
+\caption{Overlapping Compression at Stride Four. Summary $C_2$ includes positions 4 through 11. A query at position 9 cannot yet read it.}
+\end{figure}
+
+For Pro the report specifies $m=4$, $k=1024$, a local window of 128 and a heavy compression ratio of 128. At the boundary after $2^{20}$ source tokens there are 262,144 CSA entries to index. The main attention reads up to 1,024 of these and up to 128 local entries. An HCA layer has 8,192 summaries and up to 128 local entries. Counting a local position and a summary containing it as two entries is intentional. They are two distinct vectors. The read count excludes index scores, normalisation, rotary operations and the partial block that a streaming implementation must keep.
+
+Let $T$ be divisible by $m$. At a query with $t$ strictly earlier positions there are $\lfloor t/m\rfloor$ complete preceding blocks. Summing from $t=0$ to $T-1$ gives $m\sum_{j=0}^{T/m-1} j=T(T/m-1)/2$. This is the number of candidate block scores for a dense scan of the compressed history. For $T=2^{20}$ and $m=4$ the count is about 137.4 billion per sequence, before multiplying by the number of index heads. The top-$k$ restriction on the main product does not eliminate these scores. Tile the scan and merge running top-$k$ lists instead of writing every score to device memory.
+
+\subsection{Separating Compression Loss from Selection Loss Across Context Curricula}
+The Pro run is reported at 33 trillion tokens with a maximum batch of 94.4 million tokens and lengths progressing from 4K to 16K, 64K and 1M~\cite[Sec.~4.2.2]{frv4}. At a fixed 94.4 million token budget, going from 4,096 to 1,048,576 drops the number of whole sequences from roughly 23,047 to 90. A batch of adjacent chunks of the same archive can contain far fewer independent guides still. Keep a second measurement of distinct source families per update.
+
+\begin{lstlisting}[caption={Separation of Compression Error and Selection Error}]
+save a prefix, its document boundaries and its target span
+for each tested query in the prefix:
+    reconstruct every legal summary from the uncompressed rows
+    compare with the streaming summaries at that exact position
+    evaluate the trained layer on all legal summaries
+    evaluate it again on the oracle set and on the learned set
+    save output differences and the discarded mass for each head
+repeat after moving the target digit across each block boundary
+\end{lstlisting}
+The oracle comparison isolates a restriction on the choice of summaries. To test the representation itself, train a branch with smaller groups at matched operations and another with the original groups and a wider local window. If the digit disappears from a full read of the summaries at every alignment, increasing $k$ has little justification. If only one alignment fails, inspect completion of the last block and resetting at document boundaries before changing the architecture.

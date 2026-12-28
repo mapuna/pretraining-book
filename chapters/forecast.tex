@@ -1,0 +1,174 @@
+\chapter{The Training Compass, Performance Forecasting and Ablation Economics}\label{fc:task}
+
+Before commissioning a 69-billion-parameter model, or even a 3-billion-parameter model over ten trillion tokens, write down the operational decision the run serves. In practice, the costliest mistake in a pretraining group is launching a full from-scratch run when an existing checkpoint adapted by post-training or continual pretraining would have met the deployment constraint at one fiftieth of the compute, or conversely committing $100\%$ of a cluster allocation to the main run and leaving zero GPU hours for the ablations and bug restarts that every frontier project encounters~\cite{smolplay}.
+
+\section{The Training Compass and Realistic Ablation Budgeting}\label{plan:compass}
+
+Following the decision framework documented in \emph{The Smol Training Playbook}~\cite{smolplay}, structure every pretraining proposal through three sequential checks before reserving a cluster:
+\begin{enumerate}
+\item \textbf{Why Pretrain From Scratch?} Exhaust prompting, retrieval augmentation, supervised/RL post-training and continual domain pretraining on strong open checkpoints first. Pretraining from scratch is warranted only when you must alter an immutable foundation decision: testing a novel architecture, objective or tokeniser; hitting a strict edge memory and latency envelope where an overtrained $1\text{B}$ to $3\text{B}$ dense model must match older $7\text{B}$ to $8\text{B}$ models (as in SmolLM2/SmolLM3~\cite{smol,smollm3}); guaranteeing clean legal/data provenance; or serving underrepresented languages and modalities whose script fertility is crippled by existing vocabularies.
+\item \textbf{Selecting the Backbone Class from Deployment Backward.} Fix serving hardware, concurrency and context-length targets \emph{before} choosing architecture class:
+ \begin{itemize}
+ \item \emph{Dense Transformers} remain the simplest, highest-MFU choice when edge VRAM caps total stored weights (e.g.\ $3\text{B}$ to $8\text{B}$ on laptops or single GPUs) and engineering headcount is small.
+ \item \emph{Fine-Grained Mixture-of-Experts} provides a $4\times$ to $7\times$ compute efficiency ratio~\cite{moeel} once server deployments can hold $30\text{B}$ to $1\text{T}$ weights across multi-GPU nodes while paying active FLOPs of a $3\text{B}$ to $37\text{B}$ model, at the cost of all-to-all interconnect sensitivity and router-balancing complexity.
+ \item \emph{Hybrid Linear/Full-Attention Stacks} slash long-context KV-cache memory, yet require careful validation on multi-hop retrieval and downstream RL precision (Section~\ref{long:linear}).
+ \end{itemize}
+\item \textbf{One-Variable-at-a-Time Derisking and the True Ablation Compute Ledger.} Never assemble five unverified paper ideas into a hero run simultaneously. Start from a battle-tested baseline configuration (architecture, AdamW/WSD hyperparameters and reference web mixture), build a fast $1\text{B}$ to $3\text{B}$ ablation testbed on $30\text{B}$ to $100\text{B}$ tokens (plus $50\text{B}$-token late-checkpoint annealing branches for high-skill math/code datasets, Section~\ref{d:curricula}), and change strictly one axis per experiment. Crucially, budget compute honestly for derisking and failures: in the published ledger for \textbf{SmolLM3}~\cite{smollm3,smolplay}, the final $11.2\text{T}$-token $3\text{B}$ main run consumed $276{,}480$ H100 GPU-hours ($384$ H100s for $30$ days), whereas architecture, tokeniser, data-mixture and mid-training ablations plus mid-run bug restarts consumed over \textbf{$161{,}500$ additional H100 GPU-hours}, more than $37\%$ of the project's $438{,}000+$ total H100 GPU-hours, and nearly $60\%$ of the main run itself. A cluster proposal that allocates $95\%$ of its hours to the final job cannot survive its first loss spike or data bug.
+\end{enumerate}
+
+Once the backbone class and ablation reserve are set, how accurately can small ladder runs predict downstream task accuracy at target scale? Even knowing that model H will save $0.04$ nats per token on city guides leaves open whether that saving lands on boilerplate stop descriptions or on the winning bus number among four competing choices.
+
+\section{Two-Stage Task Accuracy Forecasting}
+
+Suppose four candidate bus numbers compete: a model assigning $0.35$ to the right bus and $(0.40,0.15,0.10)$ to distractors suffers the exact same target cross-entropy $-\log 0.35$ as a model assigning $(0.35,0.25,0.22,0.18)$, yet greedy decoding fails on the first and succeeds on the second. Forecasting task accuracy from compute therefore requires tracking both target likelihood and distractor separation.
+
+\subsection{Geometric Versus Arithmetic Pass Rates and Two-Stage Sigmoids}
+
+Section 3 of the GPT-4 technical report~\cite{fcgpt} describes two forecasts. The authors predicted the final loss on a held-out collection of their own code shortly after training began, without using partial results from the run. For the HumanEval experiment they estimated the probability $p_i(C)$ of solving programming problem $i$ at training compute $C$. On a group $S$ of problems, the quantity fitted to a power law was
+\[
+ -\frac{1}{|S|}\sum_{i\in S}\log p_i(C).
+\]
+If the fitted value is $y$, then $\exp(-y)$ estimates the geometric mean pass probability over those problems. For two problems with pass probabilities 0.9 and 0.1, the geometric mean is 0.3 and the arithmetic mean is 0.5. A forecast of one cannot be reported as a forecast of the other.
+
+Suppose a small model solves none of 100 independent attempts on a particular problem. The empirical logarithm is undefined as a finite number. Even if the true probability is 0.01, the chance of observing no successes is $0.99^{100}\simeq0.366$. In the GPT-4 experiment the authors excluded the 15 hardest items and divided the rest into six groups by difficulty. Their Figure 2 shows 23 problems in the third easiest group. The report also describes an overprediction on the easiest group. When you publish a similar curve, retain the count of excluded problems and the rule for admitting one. Otherwise an improvement in coverage of the hard cases can change the population behind the curve.
+
+For the guides, I would separate the probability of copying a provided bus number from the probability of selecting it from among four plausible numbers. Retain a third measure for an open response with no candidates. Record whether the grader treats the leading zero in an identifier as significant. The string \texttt{0036} can occupy four perfectly predictable positions in a fixed-width field and still fail a grader that expects \texttt{36}.
+
+\subsection{Decomposing Loss-Forecast Error From Calibration-Curve Error}
+
+In Section~3.2 of the Llama~3 report~\cite{llama}, pretraining ladders from $6\times10^{18}$ to $10^{22}$ FLOPs predicted compute-optimal allocation near $402\text{B}$ parameters and $16.55\text{T}$ tokens at $3.8\times10^{25}$ FLOPs (implemented as $405\text{B}$), forecasting ARC-Challenge via a two-stage map $C\mapsto\text{character-normalised answer loss }L\mapsto\text{accuracy }g(L)$.
+
+Let $f(N,D)$ predict the loss $L$ on the target task, and let $g(L)$ predict accuracy. Bhagia and colleagues~\cite{fcladder} give an example of this approach when training continues well beyond the compute-optimal token count. Their Table 1 and Section 2 describe four sizes from 190 million to 1.3 billion nonembedding parameters. For each they ran four budgets with 20, 40, 100 and 200 tokens per nonembedding parameter. They estimate $5.2\times10^{21}$ operations for these 16 runs under the $6ND$ convention. Their Figure 2 permits the following comparison for the 7B target trained on about four trillion tokens.
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Task & Forecast (\%) & Measured (\%) & Error in points\\
+\midrule
+MMLU &48.4&49.0&$-0.6$\\
+HellaSwag &82.5&81.3&$+1.2$\\
+ARC-Challenge &51.5&61.9&$-10.4$\\
+ARC-Easy &76.6&84.6&$-8.0$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+I have subtracted the measured accuracy from the forecast and shown four of the eight tasks. The same sequence of training jobs yielded an error of less than one point on MMLU and more than ten on ARC-Challenge. If ARC-Challenge were your reason for training the model, the mean error over eight tasks would be a poor guide to the risk.
+
+When the target run is complete and its actual accuracy $a$ and loss $L$ are available, write $\widehat L=f(N,D)$. Add and subtract $g(L)$ to obtain
+\begin{equation}
+ g(\widehat L)-a =
+ \underbrace{g(\widehat L)-g(L)}_{\text{loss forecast}}
+ +\underbrace{g(L)-a}_{\text{accuracy given loss}}.
+ \label{fc:errors}
+\end{equation}
+Keep both terms. One can cancel the other. If the second term is large, collect the differences between the correct score and the largest wrong score. Check whether the new model favours particular answer positions or has learnt the spelling of every candidate. More precise estimates of $f$ cannot remove the second term.
+
+It is possible to put a number on each error as soon as a run finishes. Suppose the forecast gave 68 percent accuracy. Put the measured loss in the same fitted curve without changing any of its coefficients. It now gives 64 percent. Finally score the answers and suppose you get 67 percent. The original forecast missed by only a percentage point. Its error from using the forecast loss was $68-64=4$ points. At the measured loss the curve itself missed by $64-67=-3$ points.
+
+I would report these differences alongside the overall error. If we use the curve to decide how much more text to buy, we are relying on its response to a change in loss. A cancellation at the present budget gives us little evidence about that response.
+
+\subsection{Slope Amplification Near the Sigmoid Midpoint and Hinted Ladders}
+
+Let us use an illustrative four-choice task and measure $L$ in nats per answer byte. Suppose a fit gives
+\[
+ g(L)=0.25+\frac{0.75}{1+\exp(12(L-0.55))},
+\]
+where the lower asymptote $0.25$ models uniform guessing and the steepest slope $|g'(0.55)|=2.25$ per nat/byte occurs at midpoint $g(0.55)=0.625$.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=14cm,y=5cm,font=\small\sffamily,>=Stealth]
+\fill[teal!8] (.52,.18) rectangle (.58,1);
+\foreach \y in {.25,.50,.75,1}{
+  \draw[black!20](.20,\y)--(.90,\y);
+  \node[left] at (.20,\y){$\y$};}
+\draw[->](.20,.18)--(.94,.18);
+\draw[->](.20,.18)--(.20,1.08) node[right]{Accuracy};
+\foreach \x in {.2,.3,.4,.5,.6,.7,.8,.9}
+  \node[below] at (\x,.18){$\x$};
+\draw[domain=.2:.9,very thick,teal,samples=120] plot (\x,{.25+.75/(1+exp(12*(\x-.55)))});
+\foreach \x/\y in {.52/.69178,.55/.625,.58/.55822}{
+  \fill[ink] (\x,\y) circle (1.7pt);}
+\draw[dashed,ochre] (.52,.69178)--(.58,.69178)--(.58,.55822);
+\draw[->,ochre] (.74,.76)--(.585,.64);
+\node[align=center] at (.75,.86){13.36 points};
+\node at (.55,.02){Loss in nats per answer byte};
+\end{tikzpicture}
+\caption{The same loss error has different effects at different scales. The shaded interval extends from 0.52 to 0.58. The curve and all marked values are calculated from the illustrative fit.}
+\end{figure}
+
+Suppose the forecast loss is 0.52, the measured loss is 0.58 and the measured accuracy is 60 percent. The first contribution in equation~\eqref{fc:errors} is $69.18-55.82=13.36$ percentage points. The second is $55.82-60=-4.18$ points. Reporting only the total of 9.18 points would conceal a larger miss in the first stage.
+
+Smoothing the relation over intermediate checkpoints can help estimate its slope. Bhagia and colleagues describe their smoothing and an additional assumed point at zero loss and perfect accuracy in Section 3.2. Refit with and without such constraints. If all observed models lie near the lower asymptote, the difference between these extrapolations can exceed the uncertainty from fitting any one of them. An assumed endpoint at $(L=0,\text{acc}=1)$ should never enter your count of independent observations.
+
+When every small ladder model sits at zero accuracy on hard reasoning tasks, van Adrichem et al.~\cite{fchint} vary a continuous hint parameter $H$ (partial reference prefixes or teacher logit mixing $z_{\rm model}+Hz_{\rm teacher}$, recovering the unassisted task at $H=0$) and fit $A(\log_{10}C,H)=\ell+(u-\ell)\sigma(b\log_{10}C+cH+d)$, forecasting Delphi's unassisted GSM8K score ($25.9\%$ at $10^{23}$ FLOPs) within three points from $\le 10^{20}$-FLOP pilots.
+
+\section{Model Ladders, Error Propagation and Value of Information}\label{fc:decision}
+
+A forecast earns its compute cost only when it can alter an engineering decision, such as whether $7.25\text{B}$ model E will clear a $65\%$ accuracy bar on hardware unable to fit $69\text{B}$ model H.
+
+\subsection{Prospective Held-Out Scale Ladders and Variance Propagation}
+
+A model ladder is a set of training runs arranged so that the smaller ones can be used to predict outcomes at successively larger scales. An intermediate checkpoint of one run can supply a useful observation of the relation between loss and accuracy. It is a poor substitute for a completed shorter run if the shorter run would already have reduced its learning rate. Preserve the endpoint policy across the comparisons.
+
+Here is a prospective design for the decoders in Table~\ref{counts}. At each size from A through D train two independent jobs, one with $D_0$ tokens and one with $2D_0$. The table uses equation~\eqref{ops} at 4096 positions. The last column includes both jobs, assuming a full loss mask. The letters in the first column identify architectures, so that decoder D and the token count $D_0$ have distinct meanings.
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Decoder & $D_0$ in billions & GFLOP per token & Both jobs, FLOP\\
+\midrule
+A & 6 & 2.705 & $4.87\times10^{19}$\\
+B & 12 & 5.134 & $1.85\times10^{20}$\\
+C & 24 & 8.506 & $6.12\times10^{20}$\\
+D & 60 & 20.234 & $3.64\times10^{21}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+First fit on A, B and C. File predictions for both D jobs before opening their evaluation results. The six training endpoints offer little redundancy for the five parameters in equation~\eqref{power}. Compare that fit with a simpler one using equal exponents. Publish both forecasts, including any implausible minima, and record which one will guide the next decision. The two token budgets at D distinguish a failure to predict the benefit of extra data from a common offset at that size.
+
+Suppose on D you predicted 56 and 63 percent and observed 52 and 59 percent. The predicted increment of seven points is accurate in this example, though both absolute levels miss by four. If you are considering the extra 60 billion tokens on D, the first comparison is encouraging. If you need at least 61 percent, the second forecast would have led to the wrong decision. Recompute equation~\eqref{fc:errors} separately at each endpoint.
+
+The eight jobs cost approximately $4.49\times10^{21}$ operations. That is 16.0 percent of the budget for E at 600 billion tokens and about 0.52 percent of the budget for H at two trillion. The smaller fraction conceals a much longer extrapolation. E already requires about 11.5 times the operations of the larger D job. A and D see roughly 17 and 20 tokens per parameter at their first endpoints. E at 600 billion tokens sees about 83. I would add an experiment at C with about 100 billion tokens to investigate this change in exposure. It costs $8.51\times10^{20}$ operations. A failure at this point concerns the long-training part of the forecast even though the parameter count lies inside the fitted range.
+
+If the pilots in Section~\ref{mr:sampling} have already been run, check their manifests before charging for another experiment at the same size. Reuse is justified only for the same mix, tokeniser, resolution, schedule and target definition. An endpoint already inspected during recipe selection belongs to development. Reserve a different run for testing the forecast.
+
+What does it mean to withhold the large run? I would give a colleague the predictions for the run and the scoring program before she showed me its results. Suppose that after seeing the answers I discover that a different collection of easy questions gives a much closer prediction. I have learnt something useful about the choice of questions. I have also used the withheld run in making that choice.
+
+For the next test I would retain both predictions on the present run, with the dates on which I made them. The earlier one estimates what I could have decided before paying for the run. The later one proposes a procedure to test at the next scale. Keeping only the later result would make the procedure look more reliable than the evidence warrants.
+
+\subsection{Propagating Correlated Two-Stage Estimation Error}
+
+Let $\delta_L$ be the error in the loss forecast and $\delta_g$ the error of the fitted accuracy curve evaluated at the actual loss. If $g$ is smooth near that loss and $\delta_L$ is small, equation~\eqref{fc:errors} gives the approximation
+\[
+ \operatorname{Var}(\delta_A)\simeq
+ g'(L)^2\operatorname{Var}(\delta_L)
+ +\operatorname{Var}(\delta_g)
+ +2g'(L)\operatorname{Cov}(\delta_L,\delta_g).
+\]
+The covariance occurs because the same pilots can determine both fits. With a slope of $-2.25$, a loss error standard deviation of 0.02 and a curve error standard deviation of 0.03 in accuracy units, the standard deviation of the accuracy forecast error is about 4.30 percentage points at correlation $+0.4$. At correlation $-0.4$ it is about 6.33 points. A shift of two points in this estimate can affect which side of a deployment threshold the lower limit occupies. Neither calculation accounts for systematic error in the shape of the fitted curve.
+
+When replicated jobs are available I would resample complete runs within each experimental condition. If runs of different sizes share the same randomly selected corpus, resample their common corpus draw together. Then resample evaluation families once per replicate and use those families for every checkpoint. This preserves the fact that some guides are hard for every model.
+
+\begin{lstlisting}[caption={Joint Refitting with a Withheld Size}]
+reserve both endpoints of the largest test size
+for each replicate:
+    resample independent training groups within the design
+    draw evaluation families with replacement
+    use that draw for every loss and accuracy measurement
+    fit task loss on completed training endpoints
+    fit accuracy given loss on whole checkpoint trajectories
+    save both predicted losses, both accuracies and their gain
+record failed fits and inspect the extrapolated ranges
+compare frozen forecasts with the reserved endpoints
+\end{lstlisting}
+
+With one job per cell, resampling that job always gives the same trajectory. The eight-job design can expose a forecast error at D, but it cannot estimate training variation at each size. To measure it, repeat the cells that most influence the decision. If all the large runs use one seed, report that the spread from resampling guides is conditional on those fitted models. Even with repeated runs, a percentile band obtained by refitting describes uncertainty within the assumed model. Check it against errors on withheld sizes before using it as a prediction interval.
+
+\subsection{Bayesian Value of Information for Pilot Pairs and Architecture Shifts}
+
+Suppose a visual-prefix modification saves $0.30$ budget units with prior probability $0.4$ and costs $0.15$ units with probability $0.6$ (prior expected gain $0.03$, perfect-information ceiling $0.4(0.30)=0.12$). A paired pilot with sensitivity $s=0.8$ and false-positive rate $f=0.2$ yields expected adoption value $0.4(0.8)(0.30)-0.6(0.2)(0.15)=0.078$, adding $0.048$ units of decision value, justifying a paired C trial costing $0.0146$ units while ruling out a paired D trial costing $0.0866$ units. Likewise, when crossing architecture classes (dense E versus routed K, or dense H versus $3.11\text{T}$ sparse N), run matched-FLOP and matched-wall-clock pairs at two affordable ladder points before extrapolating dense scaling curves across conditional-computation boundaries.
+
+\input{chapters/plan}

@@ -1,0 +1,168 @@
+\chapter{Compute-Optimal Scaling Laws and Architecture Budgets}\label{scaling}
+Suppose a cluster reservation supplies $4.7\times10^{22}$ useful floating-point operations. You can spend that budget showing a seven-billion-parameter dense decoder a trillion tokens, or training a far larger network on fewer tokens; choosing rationally requires estimating how validation loss responds to parameter count $N$ and token count $D$ simultaneously, together with the serving demand the checkpoint must satisfy after release.
+
+\section{IsoFLOP Optimisation and Token-to-Parameter Ratios}
+Let $N$ denote active dense matrix parameters and $D$ training tokens. Section~\ref{math:flops} established the dense projection budget $C\simeq 6ND$ (restoring sequence-length attention terms in Section~\ref{sizes} below).
+
+A convenient empirical description of the validation loss is
+\begin{equation}
+ \ell(N,D)=\ell_\infty+A N^{-\alpha}+B D^{-\beta}.
+ \label{power}
+\end{equation}
+All four coefficients besides the floor are positive. The floor absorbs the loss that the fit cannot remove by increasing either resource. Interpreting it as the true entropy of the language would require a justification for extrapolating the fit indefinitely. Early empirical work by Kaplan and colleagues \cite{kap} and the subsequent study by Hoffmann and colleagues \cite{chi} illustrate how the allocation depends on the experiments used in the fit.
+
+Imagine transferring a small fraction of the budget from reading more text to increasing the width of the model. At fixed $C$ a doubling of $N$ would halve $D$. More generally, multiplying $N$ by $e^t$ multiplies $D$ by $e^{-t}$. This is a convenient way to vary the allocation without ever leaving the budget.
+
+Substitute $D=C/(6N)$ and put $u=\log N$. After dropping the constant floor, the loss and its derivative with respect to $u$ are
+\begin{align*}
+ f(u)&=Ae^{-\alpha u}+B(6/C)^\beta e^{\beta u},\\
+ f'(u)&=-\alpha Ae^{-\alpha u}+\beta B(6/C)^\beta e^{\beta u}.
+\end{align*}
+For small enough $u$ the first term in the derivative dominates and increasing the model size helps. For large enough $u$ the second dominates and the loss increases because we have had to give up too much text.
+Differentiating once more gives a sum of positive terms. There is consequently just one zero of the derivative. At that zero, substitute $D=C/(6N)$ into $\alpha A N^{-\alpha}=\beta B D^{-\beta}$ and multiply by $N^\alpha(C/6)^\beta$. Solving for $N$ gives
+\[
+ \alpha A N^{-\alpha}=\beta B D^{-\beta},\qquad
+ N_*=\left[\frac{\alpha A}{\beta B}
+            \left(\frac C6\right)^\beta\right]^{1/(\alpha+\beta)}.
+\]
+The left and right sides of the first equality are savings per fractional increase in the respective resources. At equal exponents both $N_*$ and $D_*$ grow as $\sqrt C$, but the ratio $D_*/N_*$ still depends on the coefficients. You cannot recover a universal tokens-per-parameter rule from the exponent alone.
+
+\begin{figure}[htbp]\centering
+\begin{tikzpicture}[x=1.42cm,y=4.2cm,>=Stealth,font=\small\sffamily]
+\draw[->] (-3.3,0)--(3.55,0);
+\draw[->] (-3.25,0)--(-3.25,1.45) node[above right]{Excess loss in nats};
+\foreach \x/\n in {-3/0.5,-2/1,-1/2,0/4,1/8,2/16,3/32}
+ \draw (\x,.018)--(\x,-.018) node[below]{\n};
+\foreach \y in {0.4,0.8,1.2}{
+\draw[black!18] (-3.25,\y)--(3.2,\y);
+\node[left] at (-3.25,\y){\y};}
+\draw[dashed] (0,0)--(0,.8);
+\draw[thick,teal,domain=-3:3,samples=60] plot (\x,{.4*2^(-.5*\x)});
+\draw[thick,ochre,domain=-3:3,samples=60] plot (\x,{.4*2^(.5*\x)});
+\draw[very thick,ink,domain=-3:3,samples=60] plot (\x,{.4*(2^(.5*\x)+2^(-.5*\x))});
+\node[ink] at (0,.97){Sum};
+\node[teal] at (-1.78,.55){Model};
+\node[ochre] at (1.78,.55){Data};
+\node at (0,-.19){Billions of parameters};
+\end{tikzpicture}
+\caption{An Illustrative Fixed-Compute Curve. Measure $N$ and $D$ in billions, set $ND=320$, and use $0.4\sqrt{4/N}+0.4\sqrt{80/D}$. Doubling $N$ halves $D$. The minimum occurs at $N=4$, $D=80$.}\label{iso}
+\end{figure}
+
+At the optimum in Figure~\ref{iso}, doubling the model adds $0.4(\sqrt2+1/\sqrt2-2)=0.0485$ nats. If the held-out error of your fitted curve is 0.06 nats, the fit alone gives little reason to insist on the nominal optimum. I would time both models and include serving memory in the decision.
+
+\section{A Fit with a Held-Out Budget}
+A sweep with $D=20N$ at every point cannot tell two equal exponents apart. Under that restriction equation~\eqref{power} has only the combined coefficient $A+B20^{-\alpha}$ when $\alpha=\beta$. Vary the aspect ratio at each compute level. One inexpensive design starts with three budgets in geometric progression. At each budget try half the predicted width in parameters, the predicted count and twice that count, adjusting tokens accordingly. Add another point on the low-loss side if the lowest observed loss is at an endpoint.
+
+Use a schedule appropriate to each endpoint. Comparing a fully cooled small model with a checkpoint taken halfway through a larger model's learning rate schedule confounds schedule and size. If you branch several cooldowns from a common run, keep those observations together when estimating uncertainty. The replication study of Besiroglu and colleagues \cite{chinf} gives a reason to publish the individual observations and check the fitted coefficients against fixed-budget minima.
+
+The program below fits the exponents on a grid. For each exponent pair it solves a linear least squares problem for the floor and coefficients. Inputs use billions throughout. The example fabricates observations from a known function, reserving the last budget for extrapolation. This tests the fitting code without representing the fitted numbers as experimental findings.
+\lstinputlisting[language=Python,caption={A Held-Out Budget and a Grid of Exponents}]{code/fit.py}
+
+The grid is a numerical restriction. If the best exponent sits on its boundary, expand the range. Plot residuals against length and dataset revision. A residual that changes sign when you switch the data source need not indicate a different power law. Fit separate curves with a common evaluation distribution before pooling the runs.
+
+Cao and colleagues~\cite{bounds} analyse excess risk for one-block causal models, including a specialisation to finite-order Markov sources. Such a source makes the next symbol conditionally independent of the distant past once the most recent $r$ symbols are given. In that setting you can relate rare contexts to the sample size needed to estimate their conditionals. The assumptions are much stronger than those of our engineering fit. I would not substitute a theoretical exponent for a measurement on a deep decoder trained on mixed documents.
+
+\section{A Finite Supply of Documents}
+Suppose the 80 billion tokens at the optimum in Figure~\ref{iso} have to come from a corpus of 40 billion. If each token can be read only once, feasibility requires $N\ge8$ billion at the specified compute. The constrained optimum is at that boundary. If repetition is permitted, compare the eight billion model on one pass with the four billion model on two passes.
+
+Let the second pass count as a fraction $\eta$ of a fresh pass in the data term. The smaller model has excess loss $0.4+0.4\sqrt{2/(1+\eta)}$. The larger one has $0.4/\sqrt2+0.4\sqrt2$. For the smaller to win, we need
+\[
+ \eta>\frac{2}{(1/\sqrt2+\sqrt2-1)^2}-1\simeq0.591.
+\]
+You can now design a pilot to estimate the value of the second pass. The threshold comes from the illustrative coefficients, so a different fitted curve requires a new calculation.
+
+Qin and colleagues \cite{bridge} estimate the value of reused or paraphrased tokens. Lovelace and colleagues \cite{pt} instead add a penalty for overfitting. These formulations differ when extra training hurts. An effective count that can only increase cannot model a rising loss without an additional term. Sedova and colleagues \cite{mix} investigate scarce data mixed with abundant material. In a related experiment Xu and colleagues \cite{dc} include an auxiliary prediction loss on corrupted inputs. To compare these interventions record unique tokens, total presentations and forward passes. An auxiliary pass over the same batch consumes operations without adding unique text.
+
+\section{Inference Demand and Elapsed Time}
+Let $Q$ be the number of future tokens processed at a simplified inference cost of $2N$ operations each. For a total budget $C_{\rm life}$ the remaining training tokens are
+\[
+ D=\frac{C_{\rm life}}{6N}-\frac Q3.
+\]
+This requires $2NQ<C_{\rm life}$. At fixed $N$ the amount of training falls with demand. At a specified quality target, a smaller model trained far beyond the Chinchilla $20\times$ token-to-parameter ratio pays back its extra pretraining FLOPs over billions of serving requests~\cite{inf}, the exact economic reason modern open models such as Llama~3~8B ($15\text{T}$ tokens, $\sim 1875$ tokens per parameter~\cite{llama}), OLMo~2~\cite{olmo2} and SmolLM3~3B ($11.2\text{T}$ tokens, $\sim 3700$ tokens per parameter~\cite{smollm3,smolplay}) deliberately overtrain compact architectures by two orders of magnitude relative to pure training-compute optimality. Suppose model A costs $90{,}000$ extra device hours to train and saves $0.018$ device seconds per request at serving batch size: it breaks even after $90{,}000(3600)/0.018=18$ billion requests at equal device-hour prices.
+
+For sparse models even training wall-clock time alone can reverse an isoFLOP comparison. Let $F$ be sustained useful FLOP/s per device, $G$ device count and $W$ useful FLOPs per token, giving elapsed time $DW/(GF)$; a sparse layout using $80\%$ of the FLOPs while sustaining $60\%$ of dense MFU takes $4/3$ as long~\cite{clust}.
+
+\section{Reference Architectures and Cluster Reservations Across Scales}\label{sizes}
+Throughout this monograph M, B and T denote $10^6$, $10^9$ and $10^{12}$ parameters or tokens, and letters A through N in Table~\ref{counts} specify exact reference architectures from $350\text{M}$ dense to $3.11\text{T}$ sparse so calculations never hide behind an ambiguous label such as ``a 7B model''.
+
+\subsection{Exact Parameter and Operation Counts per Token}
+Use $L$ identical blocks from Chapter~\ref{block}, a tied vocabulary of $V=65536$ entries, heads of width $a=128$ and $g$ key and value groups. Each block has $E$ feedforward experts of width $f$ and selects $k$ of them. For the dense model $E=k=1$ and there is no router. All projections omit biases. There are two learned RMS scales per block and a final scale, each of length $d$. Rotary frequencies are fixed.
+
+Let us reconstruct a row of the table from the operations the program carries out. In design A the input vector has 1024 coordinates. The query projection gives 1024 coordinates distributed over the heads, whereas the key projection gives $4(128)=512$ because the keys are shared. The value projection has the same size as the key projection. The output projection takes us back from 1024 to 1024. In all, the attention matrices in one block contain
+\[
+ 1024(1024+512+512+1024)=3{,}145{,}728
+\]
+weights. The feedforward layer has two projections from width 1024 to 2816 and one in the reverse direction. They contribute $3(1024)(2816)=8{,}650{,}752$ weights.
+
+There are 24 blocks. The tied table contributes $65{,}536(1024)$ entries once for the whole network. Including the gains of the normalizations gives
+\[
+ 24(3{,}145{,}728+8{,}650{,}752)+65{,}536(1024)+49(1024)
+ =350{,}274{,}560.
+\]
+If we supplied each block with a choice of feedforward networks, we would have to store all of them. In estimating the work on a token we would charge only for the ones used, as well as for choosing them. This is why the following expression takes an argument.
+
+Write $r=dE$ for the router count when $E>1$ and zero otherwise. The matrix count for $j$ experts in each layer is
+\[
+ M(j)=Vd+L\{2d(d+ga)+r+3dfj\}.
+\]
+Total parameters are $M(E)+(2L+1)d$ and active parameters are $M(k)+(2L+1)d$. I count the full output matrix as active because each prediction computes all logits. A lookup alone would touch a single row. Implementations with sampled outputs or shared experts need separate counts.
+
+For a length $T$ causal sequence each head computes $T(T+1)/2$ scores. Both computing a dot product and using the result to weight a value cost about $2a$ operations per pair. Multiplying by three for training and by $d/a$ heads, then dividing by $T$, gives $6d(T+1)$ per layer per token. The table uses
+\begin{equation}
+ W(T)=6M(k)+6Ld(T+1).\label{ops}
+\end{equation}
+It assumes FlashAttention skips the masked upper triangle, and omits elementwise activations, RMSNorm, collective communication, padding, auxiliary heads, dropped expert rows and activation recomputation.
+
+\begin{table}[htbp]\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{Reference Dense and Mixture-of-Experts Decoder Architectures at $T=4096$}\label{counts}
+\begin{tabular}{crrrrrrrrr}\toprule
+ID&$L$&$d$&$g$&$f$&$E$&$k$&Total B&Active B&GFLOP/token\\\midrule
+\tableinput chapters/counts.tex
+\bottomrule\end{tabular}
+\end{table}
+In A the embedding contributes 67,108,864 parameters. Each attention sublayer contributes 3,145,728 and each feedforward sublayer 8,650,752. Adding the scales gives
+\[
+ 67{,}108{,}864+24(3{,}145{,}728+8{,}650{,}752)+49(1024)
+ =350{,}274{,}560.
+\]
+Check the attention cost on this row. At $T=4096$ it adds about 0.604 billion operations to the 2.101 billion from projection matrices. Using just $6N$ would understate the total by about 22 percent. The same omission in J is proportionally smaller because more of the work grows quadratically with width.
+
+\lstinputlisting[language=Python,firstline=21,lastline=36,caption={Parameter Counts and Useful Operations}]{code/budget.py}
+
+\subsection{Cluster Reservations and Memory Lower Bounds}
+The following estimates assume a sustained $250$~TFLOP/s per accelerator to isolate scale arithmetic from hardware variation, with persistent memory lower-bounded at $16$ bytes per parameter divided across $G$ devices:
+\begin{center}\small
+\begin{tabular}{lrrrrr}\toprule
+ID&Tokens (B)&$G$&Operations&Days&GB/device\\\midrule
+A&12&8&$3.25\,10^{19}$&0.188&0.701\\
+C&100&32&$8.51\,10^{20}$&1.23&0.608\\
+E&1,000&512&$4.67\,10^{22}$&4.22&0.227\\
+H&2,000&4,096&$8.60\,10^{23}$&9.72&0.269\\
+J&8,000&16,384&$1.87\,10^{25}$&52.90&0.373\\
+N&15,000&8,192&$6.03\,10^{24}$&34.07&6.070\\\bottomrule
+\end{tabular}
+\end{center}
+For A on a single device the same assumed rate gives 36.1 hours with 5.60 GB of persistent state. For E, sharding within each group of eight and replicating the group 64 times gives about 14.50 GB per device before temporary storage. Thus the 0.227 GB lower bound has little relevance to that layout. It is useful for ruling out layouts when even the lower bound exceeds capacity.
+
+Suppose N sustains 120 instead of 250 trillion operations per second on a representative routing trace. Its 34.07 days become 71.0 days. If the cluster trains during only 90 percent of the reservation, request 78.9 days at that measured rate. Even writing a single two-byte copy of the parameters transfers about 6.22 TB. To finish that write in 90 seconds you need about 69 GB/s of aggregate sustained storage bandwidth. A restartable snapshot can be several times larger.
+
+\subsection{Design Regimes From Sub-Billion to Three Trillion Parameters}
+For sub-billion models A and B, settle vocabulary size first: halving A from $65{,}536$ to $32{,}768$ entries saves $33.6\text{M}$ weights and $201$~MFLOP/token, paying off whenever corpus fertility rises by less than $8\%$ (Section~\ref{tok:adaptive}; compare Sphota-240M~\cite{spho}, TinyLlama~1.1B~\cite{tiny}, SmolLM2~1.7B at $11\text{T}$ tokens~\cite{smol}, SmolLM3~3B~\cite{smollm3} and consumer-GPU Puro-2B~\cite{puro}).
+
+Across the $7\text{B}$ to $70\text{B}$ regime (E through H and sparse K; compare OLMo~2 and Olmo~3~\cite{olmo2,olmo}), deployment memory often governs architecture choice: a $13\text{B}$ checkpoint in BF16 occupies $26$~GB, exceeding a $24$~GB edge card unless quantised (measure quantised accuracy on low-resource scripts before committing to F over E), while sparse K must sustain at least $40.34/46.71=86.4\%$ of E's MFU to finish faster on wall clock.
+
+At hundreds of billions to multiple trillions of stored parameters (dense I, J such as GPT-3~175B~\cite{gpt} and Llama~3~405B~\cite{llama}; sparse Qwen3-235B~\cite{qwen}, Nex~N3-266B~\cite{nex}, Trinity~Large~400B~\cite{arc}, MiniMax-01~456B~\cite{minimax}, DeepSeek-V3~671B~\cite{ds}, GLM-5~\cite{glm}, Kimi~K2~1T~\cite{kim}, DeepSeek-V4-Pro~1.6T~\cite{vfour}, and our worked 1.04T/3.11T designs M and N; as well as compact high-sparsity models such as Bienenelfe-Mini~11.9B/0.65B~\cite{bee} and MinervaE~20B/3B~\cite{minerva}), depth divisibility across pipeline stages and per-expert microbatch token density dominate systems efficiency. Notice that N ($3.11\text{T}$ total, $63.8\text{B}$ active) executes fewer FLOPs per token than $69\text{B}$ dense H because its eight active experts sum to width $8\times 2560=20{,}480 < 28{,}672$, yet holds $49.73$~TB of 16-byte optimiser state ($48.6$~GB/GPU across $1024$-way sharding) and averages only $128$ tokens per expert per microbatch when a $4.19\text{M}$-token global batch splits across $8$ shard groups and $64$ accumulation steps. Always report stored, active and trainable parameter counts separately.
+
+\section{Cluster-Optimal MoE Sparsity and Serving Disaggregation}\label{moe:serving}
+
+Routed scaling laws measured purely in theoretical FLOPs~\cite{clarkmoe,moeel} systematically overestimate the optimal expert count $E$ once deployed onto finite-bandwidth clusters and memory-constrained serving pools~\cite{clust,liewmoe}. Suppose increasing sparsity from $E/k = 16$ to $E/k = 64$ at fixed active FLOPs reduces the training tokens needed to hit target validation loss by $12\%$, while smaller grouped-GEMM tiles and wider inter-node \texttt{all\_to\_all} barriers lower sustained MFU from $48\%$ to $36\%$. Total GPU-hours scale with $\text{FLOPs}/\text{MFU}$, multiplying wall-clock cost by $0.88 / (0.36/0.48) = 1.173$: \emph{cluster-optimal} sparsity sits strictly below FLOP-optimal sparsity~\cite{clust}. At autoregressive decode time, Liew et al.~\cite{liewmoe} establish a second physical boundary: across a concurrent serving batch of $B_{\mathrm{serve}}$ tokens, the expected number of distinct experts touched in one layer under uniform routing is $E\bigl(1 - (1 - k/E)^{B_{\mathrm{serve}}}\bigr)$, which approaches $E$ rapidly once $B_{\mathrm{serve}} \gtrsim E/k$, forcing HBM to stream nearly all $E$ stored expert weight matrices on every generated token step.
+
+Four frontier serving mechanisms reshape that decode memory-and-latency envelope:
+\begin{enumerate}
+\item \textbf{Reduced-$k$ Serving, Mass Anchoring and the Reasoning Stopping Hazard.} Serving a pretrained top-$k_{\mathrm{train}}$ MoE ($k_{\mathrm{train}}=8$) at smaller $k_1 < k_{\mathrm{train}}$ cuts active routed FLOPs while keeping all $E$ experts resident (whereas raising $k_1 > k_{\mathrm{train}}$ at test time activates untrained combinations for zero accuracy gain~\cite{moehandbook}). Chen and Yao~\cite{halvek} separate expert pruning from branch-gain shift by retaining the top $k_1$ experts while dividing their probabilities by the full-softmax mass $M_{k_2}(x)=\sum_{e\in S_{k_2}(x)} p_e(x)$ of a wider reference set $k_2$: on flat-router Qwen3.6-35B-A3B (whose top $8$ of $256$ experts hold only $0.182$ of softmax mass), serving $k_1=4$ renormalised over survivors ($k_2=4$) drops MMLU by $4.65$ points and dividing by $k_2=8$ drops $3.10$ points, whereas dividing by $k_2=16$ loses only $0.35$ points ($p=0.66$) while halving routed active parameters~\cite{halvek,moehandbook}. On long-horizon \emph{reasoning} MoEs, Zeng et al.~\cite{fewerexp} expose a sharper wall-clock reversal under naive survivor renormalisation ($k_2=k_1=4$): inflating top-$1$/top-$2$ weights by $1/M_{k_1}(x)$ distorts residual gain across depth and suppresses end-of-thought delimiters (\texttt{</think>}), lengthening Qwen3-30B-A3B MATH-500 traces by $+15\%$ and dropping GPQA completion within $8{,}192$ tokens from $56.4\%$ to $41.0\%$ so total seconds per completed answer \emph{increase} despite $+6\%$ higher raw tokens/s. Preserving pre-truncation branch gain restores stopping calibration and realises true latency savings~\cite{fewerexp}.
+\item \textbf{Activated-Expert Footprint in MoE Speculative Decoding.} Standard speculative decoding (Chapter~\ref{foundations}) models target-model verification latency as nearly constant up to a draft tree of $m=16$ to $32$ tokens because a dense FFN streams identical weights from HBM whether multiplying $1$ row or $16$ rows. On a $256$-expert top-$8$ MoE, verifying $1$ token streams $8$ experts from HBM, whereas verifying a diverse $16$-token draft tree streams the \emph{distinct union} $\bigl|\bigcup_{j=1}^m S(x_j)\bigr| \approx 70\text{ to }100$ experts, multiplying memory-bound FFN verification latency almost tenfold. Kaleibar et al.~\cite{moespec} add the expected distinct activated-expert footprint directly to the speculative draft-tree objective, raising verification-time prediction $R^2$ from $0.78$ to $0.92$ and achieving up to $2\times$ higher end-to-end speculative goodput by pruning low-probability draft branches that wake cold experts.
+\item \textbf{Low-Bit Expert Storage, Batch-1 Read Shares and Fixed-Route Fisher Allocation.} Post-training 4-bit expert quantisation (\texttt{MXFP4} at $4.25\text{ bits/param}$ in \texttt{gpt-oss}~\cite{gptoss}, Kimi~K3~\cite{kimik3} and DeepSeek-V4~\cite{frv4}; \texttt{INT4} QAT in GLM-5~\cite{glm}) shrinks total model HBM far faster than batch-$1$ decode traffic: on \texttt{gpt-oss-20b}, quantising routed experts to 4-bit cuts total footprint $3\times$ ($39.0\to 12.8\text{ GiB}$ so \texttt{gpt-oss-120b} fits a single $80\text{ GB}$ GPU), yet cuts per-token batch-$1$ weight reads only $\sim 2\times$ ($6.72\to 3.45\text{ GiB}$) because every token still reads $100\%$ of BF16 attention and readout weights, which become two thirds of batch-$1$ traffic~\cite{moehandbook}. Pushing further to mixed 2-bit/3-bit/4-bit experts requires clean per-expert sensitivity scores: Yang et al.~\cite{moeprec} decompose joint MoE quantisation error into \emph{fixed-route weight distortion} plus \emph{signed routing-flip residuals} that cancel across experts in sum while corrupting single-expert probes if routes are allowed to drift. Freezing baseline routing masks during Fisher sensitivity measurement cuts Qwen3-30B-A3B expert memory by $79.7\%$ and accelerates decode throughput by $2.47\times$ over FP16~\cite{moeprec}.
+\item \textbf{Asymmetric Prefill/Decode EP and Attention-FFN Disaggregation (\texttt{AFD}).} Serving DeepSeek-V4.1-Flash~\cite{dsv41,moehandbook} sizes prefill and decode in opposite directions with data-parallel attention (\texttt{TP=CP=1}): compute-dense prefill (up to $32{,}768$ tokens/GPU) runs at narrow \texttt{EP2} to \texttt{EP8}, whereas batch-sparse decode runs at wide \texttt{EP64} to \texttt{EP128} ($15{,}700$ vs.\ $12{,}600\text{ tok/s/GPU}$ and $246$ vs.\ $198\text{ tok/s/user}$ at $64$ requests/GPU, a $+25\%$ gain), keeping slowest-rank load within $1.09\times$ the mean via online redundant hot-expert placement updated every $1{,}000$ prefill / $10{,}000$ decode steps (isolate prefill from decode EP groups, because a single rank executing prefill forces the entire EP group out of CUDA Graphs into eager mode~\cite{moehandbook}). Going further, alongside KV-cache-centric prefill-to-decode pool disaggregation (\texttt{Mooncake}~\cite{mooncake} and DeepSeek's production V3/R1 serving blueprint~\cite{dsopeninfra}), intra-layer \textbf{Attention-FFN Disaggregation} (\texttt{MegaScale-Infer}~\cite{msinfer}) places stateful KV-cache attention and stateless MoE experts on separate GPU pools linked by ping-pong microbatch M2N RDMA, while Step-3~\cite{step3} bounds the minimum active-expert fraction ($0.058$ on H800 at DeepSeek-V3 dimensions) needed to stay compute-bound. Always apply Qiu et al.'s equal-GPU-budget audit (\texttt{AFD-Ledger}~\cite{afdledger}) before disaggregating: a $1.41\times$ published per-GPU FastAFD gain over colocated \texttt{EP4} fell to $0.99\times$ once both layouts were fairly re-provisioned at an equal $72$-GPU budget.
+\item \textbf{Looped-Model KV Footprints, Self-Speculation and Reader-Writer Cache Coupling.} Weight-tied looped decoders (Section~\ref{block:looped}) save stored weight HBM without automatically shrinking KV caches: a $3$-pass $24$-layer $1.4\text{B}$ \texttt{LoopLM} stores $4.6\text{ GiB}$ fewer BF16 weights than a $72$-layer $3.9\text{B}$ dense twin ($2.67$ vs.\ $7.27\text{ GiB}$), yet writes distinct keys and values at every pass for the exact same $72$-layer KV footprint ($576\text{ KiB/token}$ at $T=4096$, decoding at an identical $173$ vs.\ $174\text{ tok/s}$ on one H100~\cite{closeloop}). Two recurrent serving optimisations convert weight reuse into latency and memory wins. First, \emph{early-iteration self-speculation} uses pass $1$ of the same weights to propose $4$ draft tokens verified in parallel by all $4$ passes ($3.1/4$ accepted, giving a lossless $1.65\times$ batch-$1$ speedup, or $1.73\times$ to $2.24\times$ combined with an FP8 KV cache~\cite{closeloop}). Second, when halving KV memory via cross-iteration cache sharing, naively reusing the final loop's cache across decoded tokens causes $4{,}096$-token reasoning KL to drift from $0.03$ to $3.60$~\cite{closeloop}: Li and Li~\cite{loopkv} show that because each pass both reads earlier KV entries and writes hidden states shaping later passes, a half-KV policy (\texttt{1133}) that wins by $+4.4$ MMLU-Pro points as a passive reader on Ouro-1.4B's full cache \emph{loses by $8.0$ points} when generating its own cache, whereas keeping pass $1$'s manifold-entry KV cache separate and sharing passes $2\dots 4$ (\texttt{1222}) halves KV memory at a stationary $4.9\times 10^{-3}$ KL divergence~\cite{closeloop,loopkv}.
+\end{enumerate}

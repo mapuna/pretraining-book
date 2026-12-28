@@ -1,0 +1,194 @@
+\section{Loss Decomposition, Calibration and Checkpoint Acceptance}\label{rd:quality}
+The training job has finished. A colleague will use the decoder to compress a collection of files. Another colleague wants it to flag doubtful transcriptions of bus numbers for review. They both ask you for the best checkpoint. Would you send them the same file?
+
+Consider the paired runs in Section~\ref{rd:trial}. For seed 301 the model trained with twelve rows per update gave the correct next byte as its first choice on $32.34\%$ of the test positions. At sixteen rows it did so on $29.91\%$. Yet the latter model had a smaller discrepancy between its reported confidence and its observed success rate under the grouping used below.
+
+For compression I would keep the model trained with twelve rows because it assigned the test file a shorter code, as we shall calculate below. I would need another measurement before using either model to decide which predictions a human should check. In the first application the cost of a prediction is the number of bits needed to encode the answer. In the second it depends on the errors among the predictions the human never sees.
+
+\subsection{Telemetry and Mixture-Adjusted Loss During Training}
+Suppose the loss displayed by the trainer has just fallen from 2.6 to 2.4. Let $w_{jt}$ be the fraction of valid targets contributed by source $j$ during interval $t$ and $\ell_{jt}$ its mean loss. For a common set of sources with positive counts in both intervals, add and subtract $\sum_j w_{j1}\ell_{j2}$ to get
+\[
+ L_2-L_1=
+ \sum_j w_{j1}(\ell_{j2}-\ell_{j1})+
+ \sum_j(w_{j2}-w_{j1})\ell_{j2}.
+\]
+The first term holds the mixture fixed. The second measures the effect of the change in mixture at the later losses. If the two sources have constant losses 2 and 4, changing the share of the easier source from 70\% to 80\% accounts for the whole decline. If a source disappears, its later loss is missing. You can still evaluate both checkpoints on the same reserved examples from that source.
+
+Even the first term compares different training examples. To measure learning, fix a development sample in advance. Run the model in evaluation mode with the same mask, context policy and target weights at successive checkpoints. Report the amount of training in consumed targets and the cumulative operations. Annotate changes in context length, data composition, optimiser settings and recovery from a checkpoint on the same plot.
+
+\begin{center}\small
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\linewidth}{@{}p{.21\linewidth}XX@{}}\toprule
+Observation & Quantity to retain & First comparison\\\midrule
+Training loss & Loss sum and valid target count by source, plus each auxiliary loss & Reweight to the previous mixture. Check which targets the mask removed.\\
+Update & Gradient norm before clipping, clipping coefficient, skipped steps and learning rate & Compare the actual weight change with the previous steps in the same layers.\\
+Numerics & Nonfinite entries, maximum absolute logits and saturation counts by tensor & Replay the same update with wider accumulation.\\
+Sparse layers & Assignments, accepted routes, dropped tokens and maximum expert load & Check the losses of the tokens denied their preferred expert.\\
+Input & Unique document families, repeats, valid targets per batch and padding & Compare reader counts with the manifest and the restored cursor.\\
+Time & Targets per second, failed steps and hours spent in recovery & Compute the charge to the next agreed validation target.\\\bottomrule
+\end{tabularx}
+\end{center}
+
+For a layer with weights $W$, log $u=\|\Delta W\|_F/\|W\|_F$ when the denominator is nonzero. Compute $\Delta W$ from the weights before and after the update on the same precision copy. With sharded weights, sum the squared norms over disjoint shards before division. For a zero-initialised projection, report the absolute change until the ratio has a meaningful denominator. A gradient norm can remain unchanged while a reset of the optimiser moments changes $u$.
+
+I use one small fixed sample for frequent checks, a larger development suite for choices of recipe and a separate test collection for the chosen comparison. An example schedule for a short run is to retain counters at every step, score the small sample every 1\% of the target budget and run the development suite at each tenth of the budget and on either side of a change in the recipe. The frequency should follow the decision. A fault that can consume the whole reservation between two checks needs an earlier alarm. A benchmark you repeatedly inspect while editing the recipe belongs in the development suite.
+
+\subsection{Loss Units Across Training Objectives}
+For a causal decoder let $p_t$ be the predicted distribution given the available prefix and $y_t$ the target. The mean negative log likelihood over the $N$ valid positions is
+\[
+ L=-\frac1N\sum_t\log p_t(y_t).
+\]
+If $q$ is the true conditional distribution at a prefix, the expected excess loss for using $p$ in place of $q$ is $\sum_jq_j\log(q_j/p_j)$. Chapter~\ref{first} shows why this quantity is nonnegative. The score rewards assigning the appropriate probability to each possible answer, including alternatives that seldom rank first.
+
+Perplexity $\exp L$ is the reciprocal of the geometric mean probability assigned to the observations. A drop of 0.01 nats per target multiplies perplexity by $e^{-0.01}=0.99005$. To combine domains, add the negative log likelihoods and counts before exponentiating. A mean of domain perplexities gives a different result. For a lossless byte model the number of bits per predicted byte is $L/\log 2$. For a subword model use the summed loss of the selected encoding divided by the number of original bytes and by $\log 2$. Specify how you treat boundaries and alternative encodings as in Chapter~\ref{evaluation}.
+
+\textbf{Masked, Multi-Token and Multimodal Objectives.}
+A masked model sees some words to the right of a predicted word. Its average negative log probability depends on the distribution of masks. Freeze the masks for a paired comparison and repeat with additional mask draws to estimate that source of variation. A pseudo-log-likelihood obtained by masking one position at a time sums conditional log probabilities with different conditioning sets. Exponentiating its negative mean does not give the ordinary causal perplexity.
+
+For multi-token prediction log each horizon with its own valid count. A token near a document boundary may supply a target for the first horizon alone. If you change the auxiliary weights, retain the ordinary next-token loss separately, as in Section~\ref{fr:horizons}. A falling weighted sum can result from reducing the weight of a difficult task.
+
+For contrastive image and text training, $K$ equal logits in one direction give a loss of $\log K$. Doubling the negative pool changes that baseline by $\log 2$. Keep the pool, duplicate policy and temperature fixed for evaluation. Retrieve against a fixed gallery as a separate test. For continuous denoising report the error by noise level, with the same target parameterisation and weighting. A mean squared error on velocity and a cross entropy on image codes have different units. To compare their generated images use the same prompts, resolution and sampling allowance.
+
+\subsection{Brier Score, Calibration and Selective Deferral}
+For a single correct label $y$, top-$k$ accuracy counts the event that $y$ is in the $k$ largest scores. Specify a rule for ties. A prediction of 0.51 and one of 0.999 for the same correct binary answer receive equal credit at $k=1$. If the answer is wrong, their log losses are $-\log(0.49)=0.713$ and $-\log(0.001)=6.908$. Accuracy alone conceals the difference.
+
+A bounded alternative is the multiclass Brier score. I use the sum over classes without a factor of one half. For one prediction it is
+\[
+ B(p,y)=\sum_j(p_j-{\bf1}_{j=y})^2
+       =1-2p_y+\sum_jp_j^2.
+\]
+Averaging over $y$ drawn from $q$ gives
+\[
+ \mathbb E_q B(p,y)=1-\|q\|^2+\|p-q\|^2.
+\]
+The minimum is attained at $p=q$. The score lies between zero and two. The log loss has no finite upper bound when the probability of the observed answer approaches zero. I keep both scores when a small number of confident mistakes account for much of the change in mean log loss.
+
+Let us put a cost on an actual error in a transcription. The correct digit is 8. A reader who assigns probability 0.9 to 8 and 0.1 to 3 incurs a Brier score of $(0.9-1)^2+0.1^2=0.02$. If the same reader interchanges the probabilities the score is $0.9^2+(0.1-1)^2=1.62$. The entry for the wrong digit contributes even though we only needed the probability of the correct digit to calculate the log loss.
+
+Suppose instead that the reader always assigns probability 0.9 to its preferred digit and is right on nine tenths of the digits in a file. From this information can you decide which bus numbers should go to a reviewer? For a bus number to be correct every digit has to be right. The same number of errors may be concentrated in a few badly damaged identifiers or spread over a large fraction of the orders. Keep the identifier of the order with each prediction.
+
+\textbf{Expected Calibration Error of the First Choice.}
+For observation $i$ let $c_i$ be the largest probability and $a_i$ the indicator of a correct first choice. A calibrated first choice satisfies $\mathbb E[a_i\mid c_i]=c_i$. Group observations into bins $I_b$ by confidence. The usual binned estimate of expected calibration error (ECE) is
+\[
+ \widehat{\mathrm{ECE}}=\sum_{b:|I_b|>0}\frac{|I_b|}{N}
+  |\bar a_b-\bar c_b|
+ =\frac1N\sum_b\left|\sum_{i\in I_b}(a_i-c_i)\right|.
+\]
+The second expression handles empty bins without dividing by zero. The absolute value follows the sum within a bin. Moving it inside would penalise a perfectly calibrated predictor that assigns probability 0.5 to a fair coin.
+
+Two predictions with confidence 0.75, one right and one wrong, give ECE 0.25. For the two-class distribution $(0.75,0.25)$ their Brier scores are 0.125 and 1.125, with mean 0.625. The program uses this example to test the evaluator.
+\lstinputlisting[language=Python,firstline=12,lastline=29,caption={Next-Byte Scores for a Batch of Complete Rows}]{code/quality.py}
+
+The program uses ten equal-width bins, assigning 1 to the last bin. Predictions that are overconfident on one language and underconfident on another can cancel within a bin. Publish its count, mean confidence and observed accuracy by language as well as the pooled ECE. With few examples even a calibrated model can give a positive empirical ECE. Use the same bins and resample independent document families when comparing models.
+
+Temperature scaling~\cite{rdcal} replaces logits $z$ by $z/T$ for $T>0$. A common positive temperature preserves the ordering of the logits. It can change both log loss and calibration without changing first-choice accuracy. Fit $T$ on a calibration split. Report the unmodified checkpoint's results alongside the results on fresh data after fitting $T$.
+
+\textbf{Selective Deferral Thresholds.}
+If the model answers only when $c_i\ge t$, let $A_t$ be the accepted set. Coverage is $|A_t|/N$ and the observed error rate among accepted items is $\sum_{i\in A_t}(1-a_i)/|A_t|$. Leave the error rate undefined when the set is empty. If a mistake costs 20 units and review costs one unit and always gives the correct answer, a calibrated probability $p$ makes acceptance cheaper when $20(1-p)<1$, or $p>0.95$. The probability needed here concerns the whole bus number. Confidence in its next digit cannot be substituted for it.
+
+\subsection{Calibration Audit of the Paired Manuscript Runs}
+The test file of Section~\ref{rd:trial} supplies $167\cdot64=10{,}688$ target bytes. I restored each saved model and optimiser, completed the last 48 rows and verified the test loss against the training record. I then converted the logits to double precision to compute the scores. The table gives the arithmetic mean of each metric over eight independently initialised models per recipe.
+
+\begin{center}\small
+\begin{tabular}{lrr}\toprule
+Test statistic & 12 rows & 16 rows\\\midrule
+Negative log likelihood, nats per byte & 2.41595 & 2.52626\\
+Mean of eight perplexities & 11.20959 & 12.52120\\
+Bits per byte & 3.48547 & 3.64462\\
+First choice correct & 0.31837 & 0.29655\\
+Mean confidence & 0.30446 & 0.27763\\
+Brier score & 0.81454 & 0.83386\\
+Expected calibration error & 0.02406 & 0.02629\\
+Loss on targets 1 through 8 & 2.44079 & 2.54998\\
+Loss on targets 9 through 64 & 2.41240 & 2.52287\\\bottomrule
+\end{tabular}
+\end{center}
+
+You can recover the loss for the whole file from the losses on the beginning and the remainder of each row. The first eight positions account for an eighth of the scored positions, so $(2.44079+7\cdot2.41240)/8=2.41595$ to the precision shown. Exponentiating the mean loss of the twelve-row models gives 11.20036 using the unrounded loss. It is smaller than the mean perplexity 11.20959, as expected from convexity.
+
+For every seed the model trained with twelve rows had lower log loss, a lower Brier score and higher first-choice accuracy. On ECE the preference was evenly divided. Seed 301, for example, gave 0.03241 at twelve rows and 0.02606 at sixteen. I would retain twelve rows for the compression objective. For the review decision I would request the coverage and error counts at the proposed threshold on complete identifiers. None of the byte scores in the table supplies those counts.
+
+You can read the individual results in \texttt{code/quality.csv}. To regenerate them, use the \texttt{runs} directory from Section~\ref{rd:trial} or extract the companion checkpoint archive. The evaluator writes \texttt{runs/quality.csv}.
+\begin{lstlisting}
+python3 code/quality.py runs
+\end{lstlisting}
+The program assumes every position has a target. For padded or multimodal batches, apply the scoring mask before gathering label probabilities and forming the bins. In a distributed evaluation sum the loss, Brier scores, hit counts, confidence sums and target counts over disjoint examples. For ECE, sum the signed residual in each bin across workers before taking its absolute value. Two workers with residuals $+5$ and $-5$ in the same bin contribute zero together. Adding their absolute values would give ten.
+
+\subsection{Base-Model Benchmark Suites and Multimodal Metrics}
+The guides require a model that reads the edition, follows a reference to another page and copies an identifier from a drawing. I would reserve a separate set of examples for each operation. If the combined task fails, we can then find out which operation needs attention. A public benchmark is useful when you also want a comparison with a published system. Record the benchmark revision and the exact procedure that produced your score.
+
+\begin{center}\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{}p{.22\linewidth}XX@{}}\toprule
+Question & Measurement & Control\\\midrule
+Which domains improved? & Domain loss sums and counts, following Paloma~\cite{rdpal} & Fix the weights of the domains across checkpoints.\\
+Can the model read the same passage in several languages? & Accuracy by language on parallel questions such as Belebele~\cite{rdbel} & Keep translations of an item together when resampling.\\
+Can it solve a word problem? & Final answer accuracy on GSM8K~\cite{rdgsm}, with the fraction of unparsable outputs & Fix demonstrations, answer extraction and generation limit.\\
+Does the program work? & Functional correctness on HumanEval~\cite{rdcode} at a fixed number of attempts & Use the same isolated test environment, time limits and sampling settings.\\
+Does it use a distant premise? & Accuracy by length and distance on retrieval and aggregation, as in RULER~\cite{rdrule} & Move the premise while keeping the distractors fixed.\\
+Does an image change the answer? & Accuracy by subject on MMMU~\cite{rdmmmu} and on matched drawings & Remove the image, exchange images and edit the relevant detail.\\\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Continuation Scoring Rules.}
+Suppose a model sees a prefix $x$ and has to choose one of several continuations $c_j$. Define $s_j=\sum_t\log p(c_{jt}\mid x,c_{j,<t})$. Scoring $s_j$ gives the probability ordering of those exact continuations. Including a common stopping convention matters if one is a prefix of another. Dividing by the number of tokens ranks mean token probabilities on a log scale. These two rules can disagree. A one-token answer of probability 0.4 beats a two-token answer with conditional probabilities 0.6 and 0.6 under the product rule, since $0.4>0.36$. The second wins under length normalisation.
+
+A third procedure prints all alternatives and asks for a letter. Rotate the mapping from answers to letters to measure position preferences. Check that the answer suffix, including its initial space, tokenises as intended after the prompt. If the tokeniser merges across the boundary, inspect the joint encoding and use a delimiter that preserves the shared prefix. OLMES~\cite{rdol} specifies evaluation choices of this kind. Heineman et al.~\cite{rdsignal} and Qian et al.~\cite{rdqian} examine the reliability of model comparisons. To decide whether a test can resolve changes in your run, repeat it with several fixed prompts on a sequence of development checkpoints. Estimate the change between checkpoints and its variation across prompts. Do the same for a smaller model if you intend to select a recipe on that model.
+
+\textbf{Subgroup Regressions Hidden by Pooled Means.}
+Suppose 900 English and 100 Bengali items give accuracies $(0.80,0.70)$ at checkpoint A and $(0.82,0.60)$ at B. A answers $720+70=790$ correctly. B answers $738+60=798$. The pooled score increases by 0.8 percentage points, while the equally weighted mean of the two language scores falls from 0.75 to 0.71. A requirement that Bengali accuracy fall by at most two points would rule out B on the point estimates. To quantify the uncertainty, retain the paired answers. The four marginal accuracies do not give the number of disagreements.
+
+For Chinese and Japanese text I would record failures on names, rare characters and mixed scripts separately. On Indic text I would also compare native, Roman and mixed spellings of matched utterances. A character error rate requires a choice of unit. Compute edit distance on the original code points and again on the declared grapheme segmentation if those two quantities answer different questions. On Egyptian transcriptions, score the sequence of sign identifiers separately from the spatial grouping in Chapter~\ref{ep:egypt}. A correct sign placed in the wrong group is a reading error that an unordered set of identifiers cannot detect.
+
+\textbf{Retrieval, Localisation, Speech and Video Metrics.}
+Let $G_i$ be the nonempty set of acceptable gallery items for query $i$ and $T_i(k)$ the top $k$ retrieved items. Two common scores are
+\[
+ \frac1n\sum_i {\bf1}\{G_i\cap T_i(k)\ne\varnothing\},
+ \qquad
+ \frac1n\sum_i\frac{|G_i\cap T_i(k)|}{|G_i|}.
+\]
+The first measures the fraction of queries with at least one hit. The second averages the fraction of positives recovered for each query. Retrieving one of five correct drawings scores one under the first rule and 0.2 under the second. When reporting recall at $k$, give the rule and the size of the gallery. Evaluate text to image and image to text separately.
+
+For a localised object, the intersection over union of the predicted box $P$ and the reference $G$ is $|P\cap G|/|P\cup G|$. If the boxes have areas 80 and 100 and their intersection has area 60, the score is $60/(80+100-60)=0.5$. Use the original image coordinate system for both boxes. A correct prediction on a padded crop can otherwise be scored against the wrong origin. For a model reading serial numbers, also report exact string accuracy. A location can be correct while one digit is wrong.
+
+For speech recognition let $S,D,I$ be the minimum-edit alignment's counts of substitutions, deletions and insertions. Word error rate is $(S+D+I)/N$ for $N$ reference words. Sum the counts before dividing for a corpus score. Insertions can make the rate exceed one. Keep the normalisation of case, numerals and punctuation with the result. If an empty reference corresponds to silence, record insertions there and report the false transcript rate on silent clips. For a streaming system pair the recognition score with the delay before the transcript becomes stable.
+
+For video ask which of two actions occurred first. Keep clips from a single recording in the same split. Exchange the two action intervals and change the reference order. Record the fraction correct on both versions of each pair. A classifier that always names the more frequent action first can succeed on one version and fail on every pair. When the task concerns synchronisation, shift the audio by known amounts and report the median absolute timing error and the fraction within the specified tolerance. The sampling intervals in Section~\ref{mvideo} determine which differences the input can resolve.
+
+\textbf{Auditing Human-Review Thresholds.}
+
+Let a wrong order cost $C$ and a review cost $r$. Assume for this calculation that the reviewer catches every mistake and that the costs are the same for all orders. If $p$ is the probability that the complete identifier is right, accepting it without review costs $(1-p)C$ in expectation. Reviewing it costs $r$. I would refer the order when $p<1-r/C$.
+
+For example, take $C=100$ and $r=2$ in the same units. The threshold is 0.98. Suppose your rule accepts 800 of a thousand orders without review. If a subsequent audit of all the orders finds 12 errors among the accepted ones, the coverage is $800/1000=0.8$ and the error rate among those accepted is $12/800=0.015$. Under the assumptions above the total cost was $200(2)+12(100)=1600$, compared with 2000 for reviewing every order.
+
+You cannot obtain the numerator 12 by checking only the orders the model sent for review. To estimate it in operation I would draw a random sample of accepted orders and have them checked independently. If you deliberately sample more often near the threshold, retain the sampling probabilities and use the weighting argument in Chapter~\ref{data}. Refit the threshold on development orders if necessary. Keep an independent audit for the resulting rule.
+
+\subsection{Checkpoint Selection Across Downstream Stages}
+A checkpoint selected for further training needs a test of what the next stage can learn from it. Maskey et al.~\cite{rdmask} report a change in the ordering of checkpoints across stages of a 30B mixture-of-experts pipeline. Gala et al.~\cite{rdland} study whether measurements near a set of weights predict downstream results within a model family. I would test any proposed predictor against the simpler prediction from held-out loss alone, withholding a complete run from both fits. Two neighbouring checkpoints from the same run share almost all their training history.
+
+For a small comparison take two candidate checkpoints, apply the same supervised adaptation to each and repeat it with paired seeds. Let $A_i$ and $B_i$ be the scores before adaptation and $A'_i,B'_i$ the scores after adaptation on the same task $i$. The difference
+\[
+ (B'_i-A'_i)-(B_i-A_i)=(B'_i-B_i)-(A'_i-A_i)
+\]
+measures the difference in gains. If A moves from 62 to 73 and B from 65 to 71, the initial advantage of three points for B becomes a disadvantage of two. A gains five points more from the specified adaptation. A separate comparison after tuning the adaptation for each model estimates what you can achieve with that extra tuning budget.
+
+\textbf{Checkpoint Acceptance Record.}
+For the guides in Chapter~\ref{evaluation} suppose we require an improvement of more than two percentage points on identifiers and permit at most 0.01 additional nats per target on ordinary text. Define the differences as candidate minus baseline. For accuracy we need a lower confidence bound. For loss we need an upper bound. With two fixed one-sided comparisons, allocating 0.025 to each bounds the probability of either erroneous bound by 0.05. Freeze the comparisons before opening the confirmation sample.
+
+\begin{lstlisting}[caption={Acceptance Protocol for a Candidate Checkpoint}]
+verify corpus, model, tokeniser and evaluation revisions
+verify target counts and reproduce a saved update
+if any verification fails:
+    suspend the comparison and report the first discrepancy
+compute paired differences on independent guide families
+compute the lower bound for the gain in identifier accuracy
+compute the upper bound for the increase in ordinary text loss
+if lower_gain > 0.02 and upper_loss <= 0.01:
+    accept the candidate for the specified use
+else:
+    retain the baseline and record which condition failed
+\end{lstlisting}
+
+The three-point gain in Chapter~\ref{evaluation} has a lower limit of only 0.3 points under the independent-question approximation. Even under that approximation the result fails the first condition. If several questions came from the same guide, recompute the bound using whole guides. To decide whether to collect more of them, examine the disagreements by family and estimate the number of additional independent families needed for the required precision. A numerical failure during the run calls for the replay in Section~\ref{sys:recovery} instead.
+
+With the decision keep the checkpoint identifier and parent, consumed targets, source mixture, evaluation manifests, scoring code revision, per-family loss sums and counts, unsuccessful trials and the cost to reach that checkpoint. A reader should be able to recompute the result when a deployment changes the proportion of Bengali guides or the cost of sending a drawing to a reviewer.
